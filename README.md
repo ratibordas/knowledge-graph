@@ -1,24 +1,72 @@
-# Локальная память разработки для Codex
+# Local project memory for Codex
 
-`kg` хранит правила проекта, причины решений и результаты отдельных запусков pytest. Сначала попробуйте CLI владельца на учебном Billing. Подключение к модели добровольное. Все действия ниже выполняйте в отдельном терминале вне Codex.
+Give each project its own memory of business rules, implementation decisions and test runs. Ask Codex to fix a bug in a new chat. It can look up the rule, check the relevant code, reproduce the failure and record the fix. The agent can save a proposal on its own. Only the owner can publish it as a verified decision.
 
-## Установка и проверка
+## Quick start
 
-В корне этого репозитория на macOS используйте Python 3.14 со SQLite ≥ 3.51.3 и FTS5. Для подтверждения решений потребуются Swift и системная проверка пользователя. Зависимости проверяемого проекта должны быть доступны тому же Python, что запускает `kg`.
+**Once per machine**, run this from the Local KG checkout in a regular macOS terminal outside Codex.
 
 ```sh
-python3.14 -m venv .venv
-source .venv/bin/activate
-python -m pip install . pytest==9.2.0
-make check
-kg --help
+make install
 ```
 
-`make check` запускает локальные [синтетические проверки](evals/README.md). Они не подтверждают работу хуков в вашем клиенте. При изменении исходников повторите установку пакета.
+This needs Python 3.14 with SQLite 3.51.3 or later and FTS5. Owner confirmation uses Swift and macOS LocalAuthentication. Keep this checkout in place. The installer creates a local virtual environment, links `~/.local/bin/kg` and the [local-kg skill](skills/local-kg/SKILL.md), and appends a marked section to your personal Codex `AGENTS.md`. It leaves projects, hooks and `config.toml` alone. If your shell cannot find `kg`, use `"$HOME/.local/bin/kg"` in its place.
 
-## Пример с возвратом
+**Once per project**, go to the root you trust and run this in your own terminal.
 
-Создайте два отдельных каталога на локальном диске. Сохраните значения переменных для следующих шагов. Запускайте тесты только в доверенном проекте, они исполняют его код с вашими правами. При ошибке подготовки остановитесь. Этот пример проверяет подключение. Для [приёмки с двумя чатами](docs/specs/local-kg.md#testing-decisions) начните заново на пустой копии без ручной записи карточки.
+```sh
+kg register --codex
+```
+
+Open a **new Codex chat** in that project. Ask for the change as usual, for example “Fix the discount after a partial refund and verify it.” The installed instructions ask Codex to check for local memory before editing. No service, MCP server or per-repository setup file is required. You can also invoke `$local-kg` explicitly.
+
+For a shared repository, you can copy [the portable AGENTS.md section](examples/AGENTS.md) into its existing instructions. The installer already adds this section to your personal instructions. Each teammate installs the skill and chooses their own projects. No project data or access permissions travel with the file. The [root AGENTS.md](AGENTS.md) shows how this repository uses it.
+
+Only enable projects whose context may be shared with your model provider. The database stays on disk. Retrieved facts, paths and tool output can enter model context. Separate project databases protect against accidental cross-project lookup. Processes with your filesystem permissions can still read your files.
+
+## Work and personal projects
+
+Register each root separately with the same command. Use a separate chat in each root to keep chat history separate too.
+
+| Current directory | Registration | What a search returns |
+| --- | --- | --- |
+| Work application | `kg register --codex` | Only this application's verified rules |
+| Personal application | `kg register --codex` | Only the personal application's verified rules |
+| Private or unknown project | `kg register --private` or no registration | No agent access |
+
+Each registration gets a stable ID and a database in `~/.local/share/kg/projects/<id>/`. The current physical directory selects the project. Identical folder names, ticket numbers and method names are safe. In a monorepo, choose one shared root or register non-overlapping applications separately. Nested Git repositories do not inherit access. Use `kg register --worktree ID` only to **share** a project's decisions with another working copy. Test evidence remains specific to the working copy. Changing access affects all linked copies.
+
+## Daily use
+
+1. Codex checks for relevant verified rules and their sources, then checks the code. It can record a real pytest run with `kg run`.
+2. When a decision or implementation changes, Codex proposes an update with the reason, rejected approach, method and test. Rerunning a test alone needs no new proposal. Test outcomes describe observed behavior. They cannot establish a business requirement.
+3. Review pending decisions when convenient. Run `kg status` in the project and use the displayed key, for example `kg approve eligibility`. The command shows both versions. If the source, dates, exceptions and rule are correct, type `YES` and authenticate through macOS. The next lookup can now use that revision.
+
+Until approval, drafts stay out of search and the previous applicable rule remains in use. To inspect without approving, use `kg review KEY`. To reject a change, run `kg reject KEY --reason 'Clarify the exception'`. To turn off agent access, run `kg register --private`. To remove the integration, remove only the two installed links and the section between `<!-- local-kg:start -->` and `<!-- local-kg:end -->` in the personal `AGENTS.md`. The project data stays on disk.
+
+## Check your setup
+
+From the selected project, run the following commands.
+
+```sh
+"${CODEX_HOME:-$HOME/.codex}/skills/local-kg/scripts/kg" probe
+kg status
+```
+
+Expect `enabled` and the correct project root. If you use a custom `KG_HOME`, give Codex and your terminal the same absolute path. A sandbox may also need write access to the selected project's data directory. Never give it the whole registry just to fix a write error. For a trusted project, you can start Codex CLI with a narrow grant.
+
+```sh
+id="$(kg status | python3 -c 'import json,sys; print(json.load(sys.stdin)["project_id"])')" &&
+dir="${KG_HOME:-$HOME/.local/share/kg}/projects/$id" &&
+test -n "$id" && test -d "$dir" &&
+codex --sandbox workspace-write --add-dir "$dir"
+```
+
+The agent chooses whether to follow instructions. For automatic lookup on each prompt, see [optional hooks](#optional-hooks). A missing skill, a blocked write or an unavailable test environment may prevent capture. Check `kg status` and `kg history KEY` for evidence.
+
+## Try the Billing example
+
+This optional CLI walkthrough uses synthetic data and a deliberately broken function. Start from this repository in a fresh terminal. Use a separate shell for normal work so the temporary `KG_HOME` stays confined to the demo. Do not seed this example before the [independent two-chat evaluation](docs/specs/local-kg.md#testing-decisions).
 
 ```sh
 KG_HOME="$(mktemp -d "$HOME/.kg-demo.XXXXXXXX")" &&
@@ -27,61 +75,41 @@ billing="$(mktemp -d "$HOME/kg-billing.XXXXXXXX")" &&
 cp -R tests/fixtures/billing/. "$billing/" &&
 cd "$billing" &&
 kg register --private &&
-kg doctor &&
 kg propose <<'JSON'
 {
-  "key": "eligibility", "task": "BILL-142", "title": "Скидка после возврата",
-  "scope": "Обычные заказы, расчёт в UTC",
-  "rule": "Скидка положена, если оплата за вычетом подтверждённых возвратов строго выше 10000. На равенстве скидки нет.",
-  "units": "минимальные денежные единицы",
-  "exceptions": "Заказы другой программы исключены",
-  "rationale": "Возвращённые деньги не участвуют в расчёте скидки",
+  "key": "eligibility", "task": "BILL-142", "title": "Discount after a refund",
+  "scope": "Ordinary Billing orders, UTC",
+  "rule": "Subtract confirmed refunds from the amount paid. A discount applies only above 10000. Equality does not qualify.",
+  "units": "minor currency units",
+  "exceptions": "Other discount programs are outside this policy",
+  "rationale": "Returned funds cannot qualify an order for a discount",
   "source": "owner", "valid_from": "2026-01-01",
   "method": "can_discount", "test": "tests/test_billing.py::test_refund",
-  "tags": ["возврат", "refund", "discount"]
+  "tags": ["refund", "discount"]
 }
 JSON
 kg run eligibility tests/test_billing.py::test_refund
 kg review eligibility
 ```
 
-В исходном примере ожидается `outcome=failed`. Смотрите поле `outcome` в JSON, успешное сохранение результата возможно и при падении теста. Владелец сверяет `previous`, `proposal` и `missing` с [условиями Billing](docs/specs/local-kg.md#testing-decisions), включая границу, исключения, срок и основание. Черновик скрыт из поиска.
+Expect `outcome=failed` on this version. A successful command records the result even when the test fails. For a trusted test only, the runner executes project code with your permissions. Its dependencies must be available to the KG interpreter. Incomplete file fingerprints and stale test evidence cannot count as current success.
 
-Если всё верно, выполните `kg approve eligibility`. Проверьте повторно показанный текст, введите `YES` и подтвердите действие в системном окне macOS. Для отказа используйте `kg reject eligibility --reason 'Нужно уточнить область'`. Без независимого подтверждения предложение останется черновиком. Изменения отправляйте полной карточкой с тем же ключом и числовым `expected_revision` из последней записи `kg history eligibility`.
+If you agree with the demo rule, run `kg approve eligibility`. Check retrieval from fresh processes with `kg search BILL-142 --at 2026-01-01` and `kg history eligibility`. To try the skill here, run `kg register --codex` and start a new chat from this shell.
 
-```sh
-kg search BILL-142 --at 2026-01-01
-kg history eligibility
-kg status
-```
+## Optional hooks
 
-## Новый локальный чат Codex
-
-Включайте передачу только для разрешённых данных. Контекст, включая поля правил и локальные пути, может уйти удалённой модели. Права пользователя и песочница определяют фактический доступ к файлам. Для опыта ниже оставьте в отдельном `KG_HOME` только синтетические данные.
+For clients that support [local Codex hooks](https://learn.chatgpt.com/docs/hooks), run the following from the KG checkout, with the same `KG_HOME` used for the projects. Preview changes to `${CODEX_HOME:-$HOME/.codex}/hooks.json` first.
 
 ```sh
 codex --version
 codex features list
-python -P -m kg.setup_hooks
+.venv/bin/python -I -m kg.setup_hooks
 ```
 
-Проверьте поддержку [локальных хуков](https://learn.chatgpt.com/docs/hooks), путь к `${CODEX_HOME:-$HOME/.codex}/hooks.json` и список `changes`. Предпросмотр ничего не записывает. Закройте другие редакторы настроек. Выполните следующий шаг в том же терминале, если согласны установить эти команды для пользователя и открыть проект модели.
+If the proposed commands and paths are correct, close other settings editors and run `.venv/bin/python -I -m kg.setup_hooks --apply`. The installer backs up the previous file and keeps unrelated entries. Open Codex with hooks enabled, inspect `/hooks`, compare the commands and timeouts with `kg hooks-config` and trust only the expected entries. Restart the client. Ask about an approved example without requesting tools. Check the answer, then verify the event with `kg doctor` and `kg status`. An event alone does not prove the model saw the rule.
 
-```sh
-python -P -m kg.setup_hooks --apply &&
-kg register --codex
-```
+To remove matching groups, preview `.venv/bin/python -I -m kg.setup_hooks --remove` and add `--apply` after checking the diff. Restart Codex and verify `/hooks`.
 
-Установщик добавляет недостающие группы, сохраняет приватную копию прежнего файла рядом с ним и не меняет `config.toml` и `notify`. При конфликте проверьте прежние команды KG в JSON и в `[hooks]` вручную. Сверить нужные группы можно через `kg hooks-config`.
+## Development
 
-Запустите локальный CLI из того же терминала. Разрешение записи ниже распространяется на демонстрационный проект и каталог его данных, включая реестр запретов. Используйте его только для доверенного учебного кода.
-
-```sh
-project_id="$(kg status | python -c 'import json,sys; print(json.load(sys.stdin)["project_id"])')" &&
-test -n "$project_id" && test -d "$KG_HOME/projects/$project_id" &&
-codex --enable hooks --cd "$billing" --sandbox workspace-write --ask-for-approval on-request --add-dir "$KG_HOME/projects/$project_id"
-```
-
-Откройте `/hooks`, сверьте источник, пути, команду и таймаут каждой группы с `kg hooks-config`. Подтвердите вручную только знакомые обработчики. Закройте клиент и повторите команду `codex` для нового чата. Спросите «Положена ли скидка по BILL-142 на границе? Укажи основание, без вызова инструментов». Ожидается отказ в скидке по подтверждённой редакции. Затем попросите повторить `kg run` из примера. Проверьте в терминале `kg doctor`, рост счётчиков в `kg status` и новый запуск в `kg history eligibility`. Один флаг hooks или запись о событии не доказывает получение контекста моделью.
-
-**Отключение.** Завершите сеансы, выполните `kg register --private` в проекте. Для удаления общих хуков пользователя сохраните тот же Python и `KG_HOME`. Сверьте вывод `python -P -m kg.setup_hooks --remove` и выполните `python -P -m kg.setup_hooks --remove --apply`. Исчезнут только целиком совпадающие группы. Перезапустите клиент. Проверьте `kg doctor` и `/hooks`. Файлы сохранятся. После проверки путей учебные каталоги можно удалить вручную. Для других проектов см. [хранилище, восстановление и ограничения](docs/architecture.md) и [термины](DOMAIN.md).
+Use `make check` for tests and [retrieval evaluations](evals/README.md). Automated checks use disposable data. They do not prove owner authentication or a particular client's behavior. See [pilot results](evals/pilot-results.md), [architecture and recovery](docs/architecture.md), [the specification](docs/specs/local-kg.md) and [domain terms](DOMAIN.md).

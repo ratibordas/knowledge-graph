@@ -16,7 +16,9 @@ def test_public_docs_and_examples_omit_local_identifiers_and_credentials():
         r"|-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk-|ghp_|AKIA|github_pat_|bearer )[\w-]{8,}"
         r"|(?:password|token|api[_ -]?key|secret)[\"']?\s*[:=]\s*\S+", re.I
     )
-    for path in [*documents(), ROOT / "evals/cases.json"]:
+    skill = ROOT / "skills/local-kg"
+    for path in [*documents(), ROOT / "examples/AGENTS.md", ROOT / "evals/cases.json", skill / "SKILL.md",
+                 skill / "agents/openai.yaml", skill / "scripts/kg"]:
         for number, line in enumerate(path.read_text().splitlines(), 1):
             if forbidden.search(line):
                 raise AssertionError(f"Check sensitive data at {path.relative_to(ROOT)}:{number}")

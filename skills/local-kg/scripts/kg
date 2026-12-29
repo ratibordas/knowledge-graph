@@ -1,0 +1,24 @@
+#!/bin/sh
+# Use the linked checkout's interpreter, independent of the target project's PATH.
+set -eu
+base=$(CDPATH= cd -P -- "$(/usr/bin/dirname "$0")/../../.." && pwd -P)
+python="$base/.venv/bin/python"
+case "${1:-}" in
+  probe)
+    exec "$python" -I -c '
+import sqlite3
+from kg.projects import resolve
+try:
+    enabled = resolve().codex
+except (OSError, ValueError, sqlite3.Error):
+    enabled = False
+print("enabled" if enabled else "disabled")
+'
+    ;;
+  search|run|propose|history|status|doctor)
+    # Apply the agent access policy even if the launcher omitted its session markers.
+    export CODEX_SANDBOX="${CODEX_SANDBOX:-local-kg}"
+    exec "$python" -I -m kg "$@"
+    ;;
+  *) echo "Usage: kg probe|search|run|propose|history|status|doctor" >&2; exit 2 ;;
+esac
