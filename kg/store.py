@@ -267,6 +267,11 @@ class Store:
                 UNION SELECT i.card,NULL FROM affected a JOIN identities i ON i.digest=a.digest
                 UNION SELECT NULL,i.digest FROM affected a JOIN identities i ON i.card=a.id
                     JOIN cards c ON c.id=a.id WHERE i.digest!=key_digest(c.key)
+                    -- A link-only edit does not make the independent original a derivative.
+                    AND NOT EXISTS (
+                        SELECT 1 FROM cards original JOIN identities prior ON prior.card=original.id
+                        WHERE original.key=c.key AND original.id!=c.id AND prior.digest=i.digest
+                        AND json_extract(original.body,'$.linked_revisions')='{}')
                 UNION SELECT src,NULL FROM affected a JOIN links ON links.dst=a.id
                 UNION SELECT src,NULL FROM affected a JOIN drafts ON drafts.dst=a.id
             )

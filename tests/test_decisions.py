@@ -295,3 +295,14 @@ def test_restore_cannot_revive_dependents_of_a_former_copy_of_forgotten_claim(gr
     graph.restore(previous)
     assert not graph.history("old-copy")
     assert not graph.history("reader")
+
+
+def test_rejected_link_only_edit_does_not_erase_the_original_statement(graph):
+    _publish(graph, "base", rule="Alpha")
+    _publish(graph, "mixed", rule="Independent")
+    graph.propose(RULE | {"key": "mixed", "rule": "Independent", "links": ["base"], "expected_revision": 1})
+    with patch("kg.owner.confirm"):
+        graph.reject("mixed", graph.review("mixed")["token"], "Bad citation")
+    graph.forget("base")
+    original, = graph.history("mixed")
+    assert original["rule"] == "Independent"
