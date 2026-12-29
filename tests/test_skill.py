@@ -125,3 +125,36 @@ def test_install_preserves_user_instructions_and_does_not_enroll_projects(tmp_pa
     with pytest.raises(ValueError, match="Refusing to replace"):
         install(tmp_path, codex)
     assert conflict.read_text() == "existing command"
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_upgrade_only_changes_the_exact_previous_template(tmp_path, eol):
+    codex = tmp_path / ".codex"
+    codex.mkdir()
+    path = codex / "AGENTS.md"
+    previous = (Path(__file__).parent / "fixtures/agents-v0.1.md").read_text()
+    before = "# Personal instructions\r\n\n"
+    after = "\n# Keep this too\r\n"
+    block = f"<!-- local-kg:start -->\n{previous}<!-- local-kg:end -->\n"
+    path.write_bytes((before + block.replace("\n", eol) + after).encode())
+    path.chmod(0o640)
+    install(tmp_path, codex)
+    install(tmp_path, codex)
+    assert path.read_bytes() == (before + INSTRUCTIONS.replace("\n", eol) + after).encode()
+    assert path.stat().st_mode & 0o777 == 0o640
+    assert not (tmp_path / ".local/share/kg").exists()
+
+
+@pytest.mark.parametrize("block", [
+    INSTRUCTIONS + INSTRUCTIONS, INSTRUCTIONS.replace("Local project memory", "Custom rules"),
+    "<!-- local-kg:start -->", "<!-- local-kg:end -->\n<!-- local-kg:start -->",
+])
+def test_installer_leaves_edited_or_ambiguous_instructions_untouched(tmp_path, block):
+    codex = tmp_path / ".codex"
+    codex.mkdir()
+    path = codex / "AGENTS.md"
+    path.write_text(block)
+    with pytest.raises(ValueError, match="Review"):
+        install(tmp_path, codex)
+    assert path.read_text() == block
+    assert not (tmp_path / ".local/bin/kg").exists()

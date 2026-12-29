@@ -107,12 +107,19 @@ def status(db):
 def observe_action(project, *, proposed):
     """An explicit CLI action can only acknowledge an active turn in its own session."""
     session = os.environ.get('CODEX_THREAD_ID') or os.environ.get('CODEX_SESSION_ID')
-    if project.codex and session:
-        with journal(project) as db, db:
-            db.execute("""UPDATE turns SET expected=1,decided=max(decided,?)
-                       WHERE turn=(SELECT turn FROM turns WHERE session=? AND ended=0
-                                   ORDER BY started DESC LIMIT 1)""",
-                       (proposed, session_key(project, session)))
+    if not project.codex or not session:
+        return
+    # A prompt may start at the workspace root and propose a fix inside a service.
+    # Acknowledge only the active turn, never create journals in other repositories.
+    for member in [project, *(m for m in project.members if m.project_id != project.project_id)]:
+        if not (member.home / 'events.sqlite').is_file():
+            continue
+        with journal(member) as db, db:
+            turn = db.execute("""SELECT turn FROM turns WHERE session=? AND ended=0
+                              ORDER BY started DESC LIMIT 1""", (session_key(member, session),)).fetchone()
+            if turn and db.execute("""UPDATE turns SET expected=1,decided=max(decided,?)
+                                    WHERE turn=? AND ended=0""", (proposed, turn[0])).rowcount:
+                return
 
 
 def lookup(db, event_id, result, revisions):

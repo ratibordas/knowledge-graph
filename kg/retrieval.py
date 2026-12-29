@@ -4,7 +4,7 @@ import re
 
 from .store import GraphError
 
-_IDENTIFIERS = ("task", "method", "test")
+_IDENTIFIERS = ("task", "method", "test", "feature")
 _STOP = set("в и из от по на для или что это как после проверь исправь во не про есть ли "
             "a the for and is fix how to can".split())
 
@@ -53,18 +53,23 @@ def conflicts(db, candidates, instant):
             conditions.setdefault(_normalize(body["scope"], body["condition"]), set()).add(row["id"])
     if not conditions:
         return set()
+    blocked = conflicting_conditions(db, conditions, instant, {})
+    return {card for key in blocked for card in conditions[key]}
+
+
+def conflicting_conditions(db, conditions, instant, results):
     marks = ",".join("?" * len(conditions))
     rows = db.execute(f"""
         SELECT e.value,c.body FROM entities e JOIN cards c ON c.id=e.card
         WHERE e.kind='condition' AND e.value IN ({marks})
             AND c.status='verified' AND c.start<=? AND c.end>?
     """, (*conditions, instant, instant))
-    results, blocked = {}, set()
+    blocked = set()
     for condition, content in rows:
         body = json.loads(content)
         result = _normalize(body.get("result", body["rule"]), body.get("units", ""), body["exceptions"])
         if result != results.setdefault(condition, result):
-            blocked.update(conditions[condition])
+            blocked.add(condition)
     return blocked
 
 
@@ -84,9 +89,12 @@ def seeds(db, query, instant):
     identifiers = _identifiers(query)
     if not identifiers:
         return []
+    identifiers.append(query[:4096].casefold().strip())
     marks = ",".join("?" * len(identifiers))
+    # Drive lookup by the matching rowids. Scanning the status/key index in
+    # sort order walks every verified card in each repository with no match.
     exact = db.execute(f"""
-        SELECT * FROM cards WHERE id IN (
+        SELECT * FROM cards NOT INDEXED WHERE id IN (
             SELECT id FROM cards WHERE key IN ({marks})
             UNION SELECT card FROM entities WHERE value IN ({marks})
         ) AND status='verified' AND start<=? AND end>? ORDER BY key LIMIT 48
@@ -94,6 +102,16 @@ def seeds(db, query, instant):
     if exact:
         return [(row, "exact") for row in exact]
     return text_seeds(db, query, instant)
+
+
+def topic_seeds(db, topics, instant):
+    """Join only typed, explicit business identifiers across repository boundaries."""
+    return db.execute("""
+        SELECT * FROM cards NOT INDEXED WHERE id IN (
+            SELECT e.card FROM json_each(?) t JOIN entities e
+                ON e.value=json_extract(t.value,'$[1]') AND e.kind=json_extract(t.value,'$[0]')
+        ) AND status='verified' AND start<=? AND end>? ORDER BY key LIMIT 48
+    """, (json.dumps(topics), instant, instant))
 
 
 def text_seeds(db, query, instant):
@@ -121,7 +139,7 @@ def neighbors(db, front, visited, instant, limit):
     marks = ",".join("?" * len(front))
     seen = ",".join("?" * len(visited))
     return db.execute(f"""
-        SELECT * FROM cards WHERE id IN (
+        SELECT * FROM cards NOT INDEXED WHERE id IN (
             SELECT dst FROM links WHERE src IN ({marks})
             UNION SELECT src FROM links WHERE dst IN ({marks})
             UNION SELECT b.card FROM entities a JOIN entities b

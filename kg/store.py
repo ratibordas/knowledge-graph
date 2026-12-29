@@ -111,8 +111,9 @@ def snapshot(method):
 
 
 class Store:
-    def __init__(self, home, root, *, project=None, upgrade=False):
+    def __init__(self, home, root, *, project=None, upgrade=False, read_only=False):
         self.project = project
+        self.read_only = read_only
         from .projects import private_dir
         self.home = home.resolve()
         self.root = root.resolve(strict=True)
@@ -121,19 +122,26 @@ class Store:
         private_dir(self.home)
         path = self.home / "graph.sqlite"
         ledger = self.home / "exclusions.sqlite"
-        os.close(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
-        self.db = sqlite3.connect(path.as_uri(), timeout=.02, isolation_level=None, uri=True)
+        if read_only:
+            if path.is_symlink() or not path.is_file() or upgrade:
+                raise GraphError("unavailable repository graph")
+        else:
+            os.close(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
+        mode = "?mode=ro" if read_only else "?mode=rw"
+        self.db = sqlite3.connect(path.as_uri() + mode, timeout=.02, isolation_level=None, uri=True)
         self.db.row_factory = sqlite3.Row
         self.db.create_function("key_digest", 1, lambda key: identity("key", key), deterministic=True)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA trusted_schema=OFF")
         try:
             if not self.db.execute("PRAGMA user_version").fetchone()[0]:
+                if read_only:
+                    raise GraphError("uninitialized repository graph")
                 self._initialize(ledger)
             else:
                 if ledger.is_symlink() or not ledger.is_file():
                     raise GraphError("independent exclusion registry missing")
-                self.db.execute("ATTACH ? AS ledger", (ledger.as_uri() + "?mode=rw",))
+                self.db.execute("ATTACH ? AS ledger", (ledger.as_uri() + mode,))
             if self.db.execute("PRAGMA user_version").fetchone()[0] == 1:
                 if not upgrade:
                     raise GraphError("run kg upgrade before using this project")
@@ -141,6 +149,8 @@ class Store:
             if self.db.execute("PRAGMA user_version").fetchone()[0] != 2 or _manifest(self.db) != _reference():
                 raise GraphError("incompatible or damaged schema")
             if self._behind():
+                if read_only:
+                    raise GraphError("repository requires local recovery")
                 with self.write():
                     pass
         except BaseException:
@@ -216,6 +226,8 @@ class Store:
 
     @contextmanager
     def write(self):
+        if self.read_only:
+            raise GraphError("repository is read-only, run the command in its own directory")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if self._behind():

@@ -39,8 +39,17 @@ def diagnostics(project, db):
     }
 
 
+class Version(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        # Keep distribution metadata off the prompt hook's startup path.
+        from importlib.metadata import version
+        print('kg ' + version('local-codex-kg'))
+        parser.exit()
+
+
 def dispatch():
     parser = argparse.ArgumentParser(prog='kg')
+    parser.add_argument('--version', action=Version, nargs=0, help='show the installed version')
     commands = parser.add_subparsers(dest='command', required=True)
     register = commands.add_parser('register', help='register the current project root')
     access = register.add_mutually_exclusive_group()
@@ -49,11 +58,18 @@ def dispatch():
     bind = register.add_mutually_exclusive_group()
     bind.add_argument('--move', metavar='ID')
     bind.add_argument('--worktree', metavar='ID')
+    group = commands.add_parser('workspace', help='share verified context across selected repositories')
+    action = group.add_mutually_exclusive_group(required=True)
+    action.add_argument('--codex', action='store_true', help='enable this root and replace its member list')
+    action.add_argument('--clear', action='store_true', help='remove sharing, keeping each local graph')
+    group.add_argument('roots', nargs='*', type=Path)
     commands.add_parser('hooks-config')
     commands.add_parser('hook')
     commands.add_parser('status')
     commands.add_parser('upgrade')
-    commands.add_parser('doctor')
+    doctor = commands.add_parser('doctor')
+    doctor.add_argument('--workspace', action='store_true', help='check the shared repositories read-only')
+    doctor.add_argument('--query', help='check for a common verified result in the workspace')
     commands.add_parser('replay', help='process up to 20 pending events')
     commands.add_parser('no-decision').add_argument('turn')
     for name in ('backup', 'restore'):
@@ -61,6 +77,8 @@ def dispatch():
     for name in ('review', 'approve', 'reject', 'history', 'forget', 'revoke'):
         command = commands.add_parser(name)
         command.add_argument('key')
+        if name == 'history':
+            command.add_argument('--repo')
         if name in ('reject', 'revoke'):
             command.add_argument('--reason', required=True)
     commands.add_parser('propose', help='read a decision JSON object on stdin')
@@ -71,6 +89,9 @@ def dispatch():
     search.add_argument('query')
     search.add_argument('--at')
     search.add_argument('--text', action='store_true', help='disable graph expansion')
+    scope = search.add_mutually_exclusive_group()
+    scope.add_argument('--local', action='store_true', help='search only the current repository')
+    scope.add_argument('--repo', help='filter by repository name from kg status')
     note = commands.add_parser('import')
     note.add_argument('path')
     note.add_argument('--section', required=True)
@@ -85,6 +106,9 @@ def dispatch():
             return hooks.handle(read_input())
         except Exception:
             return {'systemMessage': 'KG event not recorded. Check kg status.'}
+    if args.command == 'workspace':
+        owner.require_owner()
+        return projects.configure_workspace(args.roots, clear=args.clear)
     if args.command == 'register':
         owner.require_owner()
         return projects.register(Path.cwd(), codex=args.codex, move=args.move,
@@ -92,6 +116,11 @@ def dispatch():
     project = projects.resolve()
     if not project.codex or args.command not in ('propose', 'run', 'search', 'history', 'status', 'doctor'):
         owner.require_owner()
+    if args.command == 'doctor' and args.workspace:
+        from . import workspace
+        return workspace.doctor(project, args.query)
+    if args.command == 'doctor' and args.query is not None:
+        raise ValueError('--query requires --workspace')
     if args.command in ('no-decision', 'doctor', 'replay'):
         with queue.journal(project) as db:
             if args.command == 'doctor':
@@ -100,8 +129,16 @@ def dispatch():
                 return {'drained': queue.drain(db), 'events': queue.status(db)}
             queue.dismiss(db, args.turn)
             return {'dismissed': True}
+    from . import workspace
     from .core import Graph
-    with closing(Graph(project.home, project.root, project=project, upgrade=args.command == 'upgrade')) as graph:
+    if args.command == 'search':
+        return workspace.search(project, args.query, at=args.at, expand=not args.text,
+                                local=args.local, repo=args.repo)
+    target = workspace.repository(project, args.repo) if args.command == 'history' else project
+    if target != project and not (target.home / 'graph.sqlite').exists():
+        return []
+    with closing(Graph(target.home, target.root, project=target, read_only=target != project,
+                       upgrade=args.command == 'upgrade')) as graph:
         if args.command == 'upgrade':
             return graph.status()
         if args.command == 'backup':
@@ -119,7 +156,8 @@ def dispatch():
             return selected_note(graph, args)
         if args.command == 'status':
             with queue.journal(project) as db:
-                return project.summary() | graph.status() | {'events': queue.status(db)}
+                events = queue.status(db)
+            return workspace.status(project, graph.status()) | {'events': events}
         if args.command in ('propose', 'run'):
             if args.command == 'propose':
                 card = graph.propose(read_input())
@@ -127,31 +165,39 @@ def dispatch():
                 card = graph.run(args.key, args.test)
             try:
                 queue.observe_action(project, proposed=args.command == 'propose')
-            except (OSError, sqlite3.Error):
+            except (OSError, ValueError, sqlite3.Error):
                 card['warning'] = 'saved, could not mark turn'
+            if project.members:
+                card['repo'] = project.repo
             return card
-        if args.command == 'search':
-            return graph.search(args.query, at=args.at, expand=not args.text)
         if args.command == 'history':
-            history = graph.history(args.key)
-            if owner.agent():
-                return [{'revision': card['revision']} for card in history[:1] if card['revision']]
+            history = graph.history(args.key, latest_only=owner.agent())
+            if project.members and projects.resolve() != project:
+                raise ValueError('workspace changed during lookup')
+            if project.members:
+                return [card | {'repo': args.repo or project.repo} for card in history]
             return history
         if args.command in ('review', 'approve', 'reject'):
             preview = graph.review(args.key)
             token = preview.pop('token')
             if args.command == 'review':
-                return preview
-            if args.command == 'reject':
-                return graph.reject(args.key, token, args.reason)
-            return graph.approve(args.key, token)
+                result = preview
+            elif args.command == 'reject':
+                result = graph.reject(args.key, token, args.reason)
+            else:
+                result = graph.approve(args.key, token)
+            if project.members:
+                result['repo'] = project.repo
+            return result
 
 
 def main():
     os.umask(0o077)
     try:
-        print(json.dumps(dispatch(), ensure_ascii=False))
+        result = dispatch()
+        failed = isinstance(result, dict) and result.get('ok') is False
+        print(json.dumps(result, ensure_ascii=False), file=sys.stderr if failed else sys.stdout)
+        return int(failed)
     except (ValueError, OSError, sqlite3.Error) as exc:
         print(json.dumps({'error': str(exc)}), file=sys.stderr)
         return 1
-    return 0

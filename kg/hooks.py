@@ -107,19 +107,22 @@ def handle(data):
 
 
 def context(project, prompt):
-    from contextlib import closing
     import json
-    from .core import Graph, safe_text
+    from .cards import safe_text
+    from .workspace import search
 
     text = guidance()
     revisions = []
     dates = set(re.findall(r'\b\d{4}-\d{2}-\d{2}\b', prompt))
     if len(dates) > 1:
         return text + '\nMultiple dates. Ask which date applies.', 'ambiguous', []
-    with closing(Graph(project.home, project.root)) as graph:
-        cards = graph.search(prompt[:4096], at=next(iter(dates), None),
-                             expand=os.getenv('KG_RETRIEVAL') != 'text')
-    fields = ('key', 'revision', 'status', 'matched_by', 'title', 'rule', 'rationale', 'scope',
+    cards = search(project, prompt[:4096], at=next(iter(dates), None),
+                   expand=os.getenv('KG_RETRIEVAL') != 'text')
+    if project.members:
+        text += (f'\nCurrent repository: {project.repo}. Shared root: {project.members[0].root.name}. '
+                 'Keep each source, proposal and test in its own repo. Connect cards by task or feature. '
+                 'For omitted details use kg search KEY --repo NAME.')
+    fields = ('repo', 'feature', 'key', 'revision', 'status', 'matched_by', 'title', 'rule', 'rationale', 'scope',
               'exceptions', 'source', 'source_version', 'valid_from', 'valid_until', 'task',
               'method', 'test', 'rejected', 'solution', 'units', 'condition', 'result')
     warning = False
@@ -138,7 +141,13 @@ def context(project, prompt):
         record = json.dumps(allowed, ensure_ascii=False, separators=(',', ':'))
         if len(text) + len(record) < 2850:
             text += '\n' + record
-            revisions.append((card['key'], card['revision']))
+            key = (card['repo'] + '/' if project.members else '') + card['key']
+            revisions.append((key, card['revision']))
+        elif project.members:
+            # Reference a full decision instead of cutting off an exception or a threshold.
+            ref = json.dumps({k: card[k] for k in ('repo', 'key', 'revision')}, ensure_ascii=False)
+            if len(text) + len(ref) < 2820:
+                text += '\nLook up before use: ' + ref
     if warning:
         text += '\nStale or conflicting information withheld. Recheck locally.'
     elif len(revisions) < len(cards):

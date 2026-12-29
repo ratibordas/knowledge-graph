@@ -233,7 +233,10 @@ class Graph(Store):
             return False
 
     @snapshot
-    def history(self, key):
+    def history(self, key, *, latest_only=False):
+        if latest_only:
+            row = self._head(key)
+            return [{"revision": row["revision"]}] if row else []
         rows = self.db.execute(
             "SELECT * FROM cards WHERE key=? ORDER BY revision DESC", (key,)
         ).fetchall()
@@ -325,19 +328,30 @@ class Graph(Store):
     def status(self):
         pending = {r["key"]: missing(json.loads(r["body"])) for r in self.db.execute(
             "SELECT key,body FROM cards WHERE status='proposed' ORDER BY key LIMIT 100")}
-        counts = dict(self.db.execute("SELECT status,count(*) FROM cards GROUP BY status"))
         return {"schema": 2, "pending_keys": list(pending),
                 "pending_missing": {key: gaps for key, gaps in pending.items() if gaps},
-                "pending": counts.get("proposed", 0),
+                **self.counts()}
+
+    def counts(self):
+        counts = dict(self.db.execute("SELECT status,count(*) FROM cards GROUP BY status"))
+        return {"pending": counts.get("proposed", 0),
                 "approved": counts.get("verified", 0),
                 "runs": self.db.execute("SELECT count(*) FROM runs").fetchone()[0]}
 
     @snapshot
     def search(self, query, *, at=None, limit=5, expand=True):
+        cards = self.candidates(query, at=at, limit=limit, expand=expand)
+        self.details(cards)
+        return cards
+
+    def candidates(self, query, *, at=None, limit=5, expand=True, topics=None):
         if type(limit) is not int or not 1 <= limit <= 5:
             raise GraphError("limit must be 1–5")
         instant = _instant(at) if at is not None else _now()
-        candidates = retrieval.seeds(self.db, query, instant)
+        if topics:
+            candidates = [(row, "related") for row in retrieval.topic_seeds(self.db, topics, instant)]
+        else:
+            candidates = retrieval.seeds(self.db, query, instant)
         result, warnings, visited = [], [], set()
         remaining = 36
         depth = 0
@@ -368,10 +382,12 @@ class Graph(Store):
             remaining -= len(neighbors)
             candidates = [(row, "linked") for row in neighbors]
         result.extend(warnings[:limit - len(result)])
+        return result
+
+    def details(self, result):
         self._attach_runs(result)
         methods = {card["method"] for card in result if card.get("method")}
         observations = {method: symbols.observe(self.root, method) for method in methods}
         for card in result:
             if card.get("method"):
                 card["symbol_observation"] = observations[card["method"]]
-        return result
