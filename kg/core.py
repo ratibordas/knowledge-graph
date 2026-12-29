@@ -102,6 +102,11 @@ class Graph(Store):
             if row and row["status"] == "proposed":
                 self.db.execute("UPDATE cards SET token=NULL,status='superseded' WHERE id=?", (row["id"],))
             revision = row["revision"] + 1 if row else 1
+            # Show the owner the actual interval before approving a correction.
+            next_start = self.db.execute("""SELECT min(start) FROM cards WHERE key=?
+                AND status='verified' AND start>? AND end>start""", (key, start)).fetchone()[0]
+            if next_start:
+                end = min(end, next_start)
             inserted = self.db.execute(
                 """INSERT INTO cards(key,revision,status,body,created,start,end)
                     VALUES (?,?,'proposed',?,?,?,?)""",
@@ -200,8 +205,8 @@ class Graph(Store):
             row = self._decide(key, token, "verified")
             self.db.execute(
                 """UPDATE cards SET end=? WHERE key=? AND status='verified'
-                    AND revision<? AND end>?""",
-                (row["start"], key, row["revision"], row["start"]),
+                    AND revision<? AND start<=? AND end>?""",
+                (row["start"], key, row["revision"], row["start"], row["start"]),
             )
             body = json.loads(row["body"])
             targets = retrieval.targets(self.db, key, body.get("links", []), max(row["start"], _now()))
@@ -334,7 +339,8 @@ class Graph(Store):
         candidates = retrieval.seeds(self.db, query, instant)
         result, warnings, visited = [], [], set()
         remaining = 36
-        for depth in range(3):
+        depth = 0
+        while True:
             front = []
             conflicted = retrieval.conflicts(self.db, candidates, instant)
             stale = retrieval.stale_dependencies(self.db, candidates, instant, self._fresh)
@@ -350,9 +356,14 @@ class Graph(Store):
                 result.append(card | {"matched_by": matched, "reason": None})
                 if len(result) == limit:
                     break
+            if not front and not conflicted and candidates and candidates[0][1] == "exact":
+                candidates = [(row, match) for row, match in retrieval.text_seeds(self.db, query, instant)
+                              if row["id"] not in visited]
+                continue
             if not expand or not front or depth == 2 or len(result) == limit or not remaining:
                 break
             neighbors = retrieval.neighbors(self.db, front, visited, instant, remaining)
+            depth += 1
             remaining -= len(neighbors)
             candidates = [(row, "linked") for row in neighbors]
         result.extend(warnings[:limit - len(result)])

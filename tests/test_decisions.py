@@ -171,3 +171,74 @@ def test_linked_source_changed_while_waiting_for_owner_blocks_approval(graph):
         with pytest.raises(GraphError, match="source"):
             graph.approve("eligibility", token)
     assert graph.status()["pending"] == 1
+
+
+def test_forget_never_revalidates_derivative_claims_and_blocks_their_replay(graph):
+    _publish(graph, "base", rule="Alpha")
+    _publish(graph, "child", rule="Based on Alpha", links=["base"])
+    graph.propose(RULE | {"key": "draft", "rule": "From Alpha", "links": ["child"]})
+    _publish(graph, "other", rule="Unrelated", task="OTHER", method="other", test="other.py::test")
+    _publish(graph, "base", rule="Beta", expected_revision=1)
+    assert graph.search("child")[0]["status"] == "stale"
+    backup = graph.home.parent / "archive"
+    graph.backup(backup)
+    graph.forget("base")
+    for restored in (False, True):
+        if restored:
+            graph.restore(backup)
+        assert not graph.search("Alpha")
+        assert not graph.history("child")
+        assert not graph.history("draft")
+        assert graph.history("other")
+        with pytest.raises(GraphError, match="forgotten"):
+            graph.propose(RULE | {"key": "copy", "rule": "Based on Alpha"})
+
+
+def test_forget_covers_every_revision_of_a_discovered_alias_even_in_older_backup(graph):
+    _publish(graph, "alias", rule="Previous")
+    old = graph.home.parent / "before-alias"
+    graph.backup(old)
+    _publish(graph, "alias", rule="Current", expected_revision=1)
+    _publish(graph, "main", rule="Current")
+    graph.forget("main")
+    for restored in (False, True):
+        if restored:
+            graph.restore(old)
+        assert not graph.history("alias")
+        for key, rule in (("alias", "New text"), ("other", "Previous")):
+            with pytest.raises(GraphError, match="forgotten"):
+                graph.propose(RULE | {"key": key, "rule": rule})
+
+
+def test_bounded_correction_preserves_later_schedule_without_reactivating_previous_rules(graph):
+    _publish(graph, "term", rule="Original", valid_from="2026-01-01")
+    _publish(graph, "term", rule="Scheduled", valid_from="2028-01-01", expected_revision=1)
+    _publish(graph, "term", rule="Correction", valid_from="2027-01-01", valid_until="2028-01-01",
+             expected_revision=2)
+    assert graph.search("term", at="2028-01-01")[0]["rule"] == "Scheduled"
+    _publish(graph, "term", rule="Short", valid_from="2026-06-01", valid_until="2026-08-01",
+             expected_revision=3)
+    assert not graph.search("term", at="2026-08-01")
+    assert graph.search("term", at="2027-01-01")[0]["rule"] == "Correction"
+    _publish(graph, "term", rule="Earlier", valid_from="2025-01-01", expected_revision=4)
+    assert graph.search("term", at="2026-01-01")[0]["rule"] == "Original"
+    assert all(not c["valid_until"] or c["valid_from"] <= c["valid_until"] for c in graph.history("term"))
+
+
+def test_unknown_content_and_incomplete_numeric_condition_never_become_guidance(graph):
+    proposed = graph.propose(RULE | {"rule": "unknown", "condition": "amount 100", "result": "unknown"})
+    assert {"rule", "result", "comparison", "units"} <= set(proposed["missing"])
+    with patch("kg.owner.confirm"), pytest.raises(GraphError, match="incomplete"):
+        graph.approve("eligibility", graph.review("eligibility")["token"])
+    assert not graph.search("eligibility")
+
+
+def test_stale_exact_match_falls_back_to_fresh_text_match(graph):
+    path = graph.root / "old.md"
+    path.write_text("version")
+    _publish(graph, "old", source=path.name)
+    _publish(graph, "new", rule="Refund accepted", task="OTHER", method="calculate", test="other.py::test")
+    path.unlink()
+    current, warning = graph.search("BILL-142 refund")
+    assert (current["key"], current["matched_by"]) == ("new", "fts")
+    assert warning["status"] == "stale"

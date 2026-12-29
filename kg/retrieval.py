@@ -75,10 +75,13 @@ def _term(word):
     return f'"{word}"'
 
 
+def _identifiers(query):
+    return list(dict.fromkeys(re.findall(r"[\w:.-]+", query[:4096].casefold())))[:24]
+
+
 def seeds(db, query, instant):
     """Overfetch four short pages so rejected matches do not occupy seed slots."""
-    raw = query[:4096].casefold()
-    identifiers = list(dict.fromkeys(re.findall(r"[\w:.-]+", raw)))[:24]
+    identifiers = _identifiers(query)
     if not identifiers:
         return []
     marks = ",".join("?" * len(identifiers))
@@ -90,6 +93,11 @@ def seeds(db, query, instant):
     """, (*identifiers, *identifiers, instant, instant)).fetchall()
     if exact:
         return [(row, "exact") for row in exact]
+    return text_seeds(db, query, instant)
+
+
+def text_seeds(db, query, instant):
+    identifiers = _identifiers(query)
     # Match a compound identifier as a phrase. A different test in the same
     # module or a ticket with the same prefix is not an exact reference.
     terms = []

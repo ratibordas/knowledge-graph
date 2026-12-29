@@ -234,17 +234,33 @@ class Store:
         # and writer notices the watermark and completes the purge before use.
         with self.write():
             self.db.execute("INSERT OR IGNORE INTO ledger.blocked VALUES (?)", (identity("key", key),))
-            self.db.execute("""
-                INSERT OR IGNORE INTO ledger.blocked
-                SELECT digest FROM identities WHERE card IN (
-                    SELECT card FROM identities WHERE digest=?)
-            """, (identity("key", key),))
+            self._extend_exclusions()
         with self.write():
             pass
         return {"key": key, "forgotten": True,
                 "warning": "External sources and previously created copies may still contain this topic."}
 
+    def _extend_exclusions(self):
+        # Published links are indexed. Drafts also depend on their targets,
+        # but are deliberately absent from the searchable links table.
+        self.db.execute("""
+            WITH RECURSIVE drafts(src,dst) AS MATERIALIZED (
+                SELECT c.id,t.id FROM cards c JOIN json_each(c.body,'$.linked_revisions') ref
+                JOIN cards t ON t.key=ref.key AND t.revision=ref.value
+                WHERE c.status!='verified'
+            ), affected(id,digest) AS (
+                SELECT NULL,digest FROM ledger.blocked
+                UNION SELECT i.card,NULL FROM affected a JOIN identities i ON i.digest=a.digest
+                UNION SELECT NULL,i.digest FROM affected a JOIN identities i ON i.card=a.id
+                UNION SELECT src,NULL FROM affected a JOIN links ON links.dst=a.id
+                UNION SELECT src,NULL FROM affected a JOIN drafts ON drafts.dst=a.id
+            )
+            INSERT OR IGNORE INTO ledger.blocked
+            SELECT digest FROM affected WHERE digest IS NOT NULL
+        """)
+
     def _purge(self):
+        self._extend_exclusions()
         keys = {row[0] for row in self.db.execute("""
             SELECT DISTINCT key FROM cards WHERE id IN (
                 SELECT card FROM identities WHERE digest IN (SELECT digest FROM ledger.blocked))
@@ -262,17 +278,6 @@ class Store:
                 SELECT id FROM cards WHERE key IN (SELECT value FROM json_each(?)))""", param)
             self.db.execute("DELETE FROM cards WHERE key IN (SELECT value FROM json_each(?))", param)
 
-            def unlink(content):
-                body = json.loads(content)
-                body["links"] = [k for k in body["links"] if k not in keys]
-                body["linked_revisions"] = {k: v for k, v in body["linked_revisions"].items() if k not in keys}
-                return json.dumps(body)
-
-            self.db.create_function("unlink_topic", 1, unlink)
-            self.db.execute("""UPDATE cards SET body=unlink_topic(body),token=NULL
-                WHERE EXISTS(SELECT 1 FROM json_each(body,'$.links')
-                              WHERE value IN (SELECT value FROM json_each(?)))""", param)
-            self.db.create_function("unlink_topic", 1, None)
         self.db.execute("UPDATE metadata SET applied=(SELECT count(*) FROM ledger.blocked)")
 
     def _copy(self, source, path, version):

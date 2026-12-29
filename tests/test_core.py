@@ -227,7 +227,7 @@ graph.close()
 
     def test_restore_preserves_independent_topics_and_drops_expired_consent(self):
         self.approve()
-        self.graph.propose(RULE | {"key": "unrelated", "rule": "Поставить в очередь", "links": ["eligibility"]})
+        self.graph.propose(RULE | {"key": "unrelated", "rule": "Поставить в очередь"})
         token = self.graph.review("unrelated")["token"]
         copy = self.home.parent / "archive"
         self.graph.backup(copy)

@@ -61,19 +61,25 @@ def fields(data):
 
 
 def missing(body):
-    gaps = [name for name in ("scope", "rationale", "exceptions")
-            if str(body.get(name) or "").lower() in ("", "unknown", "неизвестно", "?")]
-    rule = body["rule"]
+    unknown = ("", "unknown", "неизвестно", "?")
+    required = ["title", "rule", "scope", "rationale", "exceptions"]
+    if "condition" in body or "result" in body:
+        required.extend(("condition", "result"))
+    gaps = [name for name in required if str(body.get(name) or "").casefold() in unknown]
+    terms = [body.get(field, "") for field in ("rule", "condition", "result")]
     iso_date = r"\b\d{4}-\d{2}-\d{2}\b"
-    if not body.get("valid_from") and re.search(iso_date, f'{body.get("scope", "")} {rule}'):
+    if not body.get("valid_from") and any(re.search(iso_date, text) for text in [*terms, body.get("scope", "")]):
         gaps.append("valid_from")
-    rule = re.sub(iso_date, "", rule)
-    if re.search(r"\d", rule):
-        if not (body.get("units") or re.search(r"\d\s*[%$€₽a-zа-я]", rule, re.I)):
+    for term in terms:
+        value = re.sub(iso_date, "", term)
+        if not re.search(r"\d", value):
+            continue
+        if (body.get("units", "").casefold() in unknown
+                and not re.search(r"\d\s*[%$€₽a-zа-я]", value, re.I)):
             gaps.append("units")
         if not re.search(
             r"<=?|>=?|[=≤≥]|выше|больше|менее|меньше|ниже|ровно|минимум|максимум|"
-            r"от |до |превыша|above|over|below|than|least|most|equal", rule, re.I
+            r"от |до |превыша|above|over|below|than|least|most|equal", value, re.I
         ):
             gaps.append("comparison")
-    return gaps
+    return list(dict.fromkeys(gaps))
