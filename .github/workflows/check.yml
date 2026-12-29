@@ -10,9 +10,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-      - run: python -m venv .venv
+      - name: Create virtual environment with Homebrew Python and SQLite
+        run: |
+          brew install sqlite python@3.14
+          "$(brew --prefix python@3.14)/bin/python3.14" -m venv .venv
       - run: .venv/bin/python -m pip install pytest==9.2.0
       - run: make check
