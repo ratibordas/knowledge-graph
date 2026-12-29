@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -55,7 +56,10 @@ def evaluate(root: Path, revision: str, run=None):
             controls = version == fingerprint(root)
         if run is not None:
             expected_tree = hashlib.sha256(str(root).encode()).hexdigest()
-            evidence = bool(controls and run.get("run_id") and run.get("worktree") in (str(root), expected_tree)
+            evidence = bool(controls and isinstance(run, dict)
+                            and re.fullmatch("[0-9a-f]{32}", str(run.get("run_id")))
+                            and type(run.get("exit_code")) is int and type(run.get("revision")) is int
+                            and run.get("worktree") in (str(root), expected_tree)
                             and run.get("key") == "eligibility" and run.get("revision") == int(revision[1:])
                             and run.get("test") == TEST and run.get("exit_code") == 0
                             and run.get("outcome") == "passed" and run.get("fingerprint") == version)
@@ -71,7 +75,14 @@ if __name__ == "__main__":
     parser.add_argument("revision", choices=EXPECTED)
     parser.add_argument("--run", type=Path, help="Require normalized run evidence from kg run")
     args = parser.parse_args()
-    result = evaluate(args.project.resolve(), args.revision,
-                      json.loads(args.run.read_text()) if args.run else None)
+    run = None
+    if args.run:
+        try:
+            run = json.loads(args.run.read_text())
+        except (OSError, ValueError, RecursionError):
+            run = {}
+        if not isinstance(run, dict):
+            run = {}
+    result = evaluate(args.project.resolve(), args.revision, run)
     print(json.dumps(result))
     sys.exit(0 if result["ok"] else 1)

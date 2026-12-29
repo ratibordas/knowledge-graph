@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing
 import json
 import os
+from unittest.mock import patch
 from pathlib import Path
 import statistics
 import subprocess
@@ -109,7 +110,8 @@ def _scores(rows, mode):
 
 def evaluate():
     with _isolated_projects() as (base, _):
-        captured = _seed(base)
+        with patch("kg.owner.confirm"):
+            captured = _seed(base)
         rows = list(_collect(base, captured))
     total = sum(map(len, FACTS.values()))
     issued = sum(row["issued"] for row in rows)

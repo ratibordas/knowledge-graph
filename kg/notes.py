@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 
-from .cards import fields
+from .cards import fields, safe_text
 from .projects import checked_file
 
 
@@ -28,11 +28,16 @@ def selected_note(graph, args):
         raise ValueError('source too large')
     source = f'{path.relative_to(graph.root)}#{args.section}'
     key = 'note-' + hashlib.sha256(source.encode()).hexdigest()[:24]
-    body = fields({'title': args.section, 'rule': section(content.decode(), args.section),
+    excerpt = section(content.decode(), args.section)
+    if not safe_text(excerpt):
+        raise ValueError('unsafe or oversized section')
+    body = fields({'title': args.section, 'rule': args.rule if args.rule is not None else 'pending',
                    'source': source, 'source_version': hashlib.sha256(content).hexdigest(),
                    **{k: vars(args)[k] for k in ('scope', 'rationale', 'exceptions') if vars(args)[k]}})
     previous = next((card for card in graph.history(key) if card['revision']), None)
-    preview = {'previous': previous, 'proposal': body | {'key': key,
+    if args.rule is None:
+        del body['rule']
+    preview = {'excerpt': excerpt, 'previous': previous, 'proposal': body | {'key': key,
                 'expected_revision': previous['revision'] if previous else 0}}
     data = json.dumps(preview, sort_keys=True).encode()
     preview_id = hashlib.sha256(data).hexdigest()
@@ -40,4 +45,6 @@ def selected_note(graph, args):
         return preview | {'preview_id': preview_id}
     if preview_id != args.apply:
         raise ValueError('preview changed, review again')
+    if args.rule is None:
+        raise ValueError('provide a separate owner summary with --rule before applying')
     return graph.propose(preview['proposal'])

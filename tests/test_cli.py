@@ -10,6 +10,8 @@ import unittest
 
 class Sandbox(unittest.TestCase):
     def setUp(self):
+        from unittest.mock import patch
+        self.enterContext(patch("kg.owner.confirm"))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
@@ -103,9 +105,9 @@ class Imports(Sandbox):
         self.call('register')
         note = self.root / 'decisions.md'
         note.write_text('# First\nHidden\n# Refunds\nDeduct returns\n# Next\nInternal')
-        args = ('import', note.name, '--section', 'Refunds')
+        args = ('import', note.name, '--section', 'Refunds', '--rule', 'Deduct accepted returns')
         preview = self.call(*args)
-        self.assertEqual(preview['proposal']['rule'], 'Deduct returns')
+        self.assertEqual(preview['excerpt'], 'Deduct returns')
         self.assertEqual(self.call('status')['pending'], 0)
         updated = '# Refunds\nDeduct approved returns'
         note.write_text(updated)
@@ -162,3 +164,53 @@ class AgentAccess(Sandbox):
         proposed = self.call('propose', data={'title': 'private', 'rule': 'Unconfirmed draft'})
         self.assertEqual(self.call('history', proposed['key'], agent=True), [{'revision': 1}])
         self.assertEqual(self.call('history', proposed['key'])[0]['rule'], 'Unconfirmed draft')
+
+
+class ReplacedRoot(Sandbox):
+    def test_same_path_with_a_new_directory_does_not_inherit_access(self):
+        project = self.call('register', '--codex')
+        moved = self.base / 'moved'
+        self.root.rename(moved)
+        self.root.mkdir()
+        self.call('status', agent=True, fail=True)
+        self.call('register', fail=True)
+        self.call('register', '--move', project['project_id'], cwd=moved)
+        self.assertEqual(self.call('status', cwd=moved)['project_id'], project['project_id'])
+        self.assertNotEqual(self.call('register')['project_id'], project['project_id'])
+
+
+class DecisionPrivacy(Sandbox):
+    def test_agent_cannot_recover_owner_reason_through_search_or_retries(self):
+        from contextlib import closing
+        from kg.core import Graph
+        project = self.call('register', '--codex')
+        proposal = {'key': 'refund', 'title': 'Refunds', 'rule': 'Deduct returns',
+                    'scope': 'retail', 'exceptions': 'none', 'rationale': 'policy'}
+        key = proposal['key']
+        reason = 'Private review note'
+        with closing(Graph(self.home / 'projects' / project['project_id'], self.root)) as graph:
+            graph.propose(proposal)
+            graph.approve(key, graph.review(key)['token'])
+            self.call('revoke', key, '--reason', 'expired', agent=True, fail=True)
+            graph.revoke(key, reason)
+            self.assertEqual(graph.history(key)[0]['reason'], reason)
+            historical = self.call('search', key, '--at', '2025-07-01', agent=True)
+            self.assertEqual(historical[0]['key'], key)
+            self.assertNotIn(reason, str(historical))
+            self.assertNotIn(reason, str(self.call('propose', data=proposal, agent=True)))
+            update = proposal | {'expected_revision': 1, 'scope': 'changed'}
+            graph.propose(update)
+            graph.reject(key, graph.review(key)['token'], reason)
+            self.assertNotIn(reason, str(self.call('propose', data=update, agent=True, fail=True)))
+
+    def test_agent_sees_incomplete_fields_without_invented_default_dates(self):
+        self.call('register', '--codex')
+        data = {'title': 'Rent', 'rule': 'Charge at checkout', 'scope': 'orders from 2026-01-01',
+                'rationale': 'policy'}
+        draft = self.call('propose', data=data, agent=True)
+        self.assertCountEqual(draft['missing'], ['exceptions', 'valid_from'])
+        self.assertEqual(self.call('propose', data=data, agent=True)['missing'], draft['missing'])
+        self.assertEqual(self.call('status', agent=True)['pending_missing'], {draft['key']: draft['missing']})
+        updated = self.call('propose', data=data | {'key': draft['key'], 'expected_revision': 1,
+                            'exceptions': 'none', 'valid_from': '2026-01-01'}, agent=True)
+        self.assertFalse(updated['missing'])

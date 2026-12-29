@@ -182,3 +182,14 @@ def pytest_sessionfinish(session):
     result = control(project, "test_extra.py::test_valid")
     assert result["outcome"] == "unknown"
     assert result["exit_code"] == (1 if "exitstatus" in mutation else 0)
+
+
+@pytest.mark.parametrize("payload", ["null", "[]", "{}", "bogus"])
+def test_supplied_invalid_evidence_never_counts_as_no_proof_required(project, payload):
+    (project / "billing.py").write_text("def can_discount(paid, refunded): return paid - refunded > 10_000\n")
+    path = project.parent / "proof"
+    path.write_text(payload)
+    result = subprocess.run([sys.executable, "-m", "evals.billing", str(project), "R1", "--run", str(path)],
+                            cwd=ROOT, text=True, capture_output=True, timeout=8)
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["evidence"] is False

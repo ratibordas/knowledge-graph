@@ -18,6 +18,8 @@ RULE = {
 
 class GraphTests(unittest.TestCase):
     def setUp(self):
+        from unittest.mock import patch
+        self.enterContext(patch("kg.owner.confirm"))
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name) / "store"
@@ -124,33 +126,22 @@ graph.close()
             self.graph.propose(RULE | {"expected_revision": 2, "valid_from": "2026-99-99"})
 
     def test_exact_test_revision_environment_and_worktree_bound_a_run(self):
-        from kg.runner import fingerprint
-        file = self.root / "helper.py"
-        file.write_text("enabled = True")
+        file = self.root / "test_orders.py"
+        file.write_text("def test_refund(): assert False")
         self.graph.propose(RULE)
-        rev = self.graph.run_revision("eligibility", RULE["test"])
-        self.assertEqual(rev, 1)
-        run = dict(run_id="first", key="eligibility", revision=rev, test=RULE["test"],
-                   outcome="failed", exit_code=1, fingerprint=fingerprint(self.root),
-                   worktree=str(self.root), environment="python",
-                   timestamp="2026-01-01T01:00:00Z")
-        self.graph.record_run(run)
+        run = self.graph.run("eligibility", RULE["test"])
+        self.assertEqual((run["revision"], run["outcome"]), (1, "failed"))
         self.approve()
-        file.write_text("enabled = False")
+        file.write_text("def test_refund(): pass")
         self.assertIsNone(self.graph.search("BILL-142")[0]["latest_run"])
-        passed = run | {"run_id": "second", "outcome": "passed", "exit_code": 0,
-                        "fingerprint": fingerprint(self.root), "timestamp": "2026-01-02T01:00:00Z"}
-        self.graph.record_run(passed)
-        self.graph.record_run(passed)
-        with self.assertRaises(GraphError):
-            self.graph.record_run(passed | {"test": "another_test"})
+        self.graph.run("eligibility", RULE["test"])
         self.assertEqual(self.graph.status()["runs"], 2)
         current = self.graph.search("BILL-142")[0]["latest_run"]
         self.assertEqual(current["outcome"], "passed")
         self.assertNotIn(str(self.root), str(current))
         other_root = self.root.parent / "another"
         other_root.mkdir()
-        (other_root / "helper.py").write_bytes(file.read_bytes())
+        (other_root / file.name).write_bytes(file.read_bytes())
         other = Graph(self.home, other_root)
         self.addCleanup(other.close)
         self.assertIsNone(other.search("BILL-142")[0]["latest_run"])

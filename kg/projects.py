@@ -23,6 +23,8 @@ class Project:
     project_id: str
     root: Path
     codex: bool
+    device: int
+    inode: int
 
     @property
     def home(self) -> Path:
@@ -34,9 +36,18 @@ class Project:
         return {'project_id': self.project_id, 'root': str(self.root), 'codex': self.codex}
 
 
+def _matches(path, device, inode):
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return False
+    return (stat.st_dev, stat.st_ino) == (device, inode)
+
+
 def register(root: Path, *, codex=None, move=None, worktree=None) -> Project:
     root = root.resolve(strict=True)
     home = data_home()
+    stat = root.stat()
     if home.is_relative_to(root) or root.is_relative_to(home):
         raise ValueError('KG_HOME must be separate from the project')
     private_dir(home)
@@ -46,30 +57,38 @@ def register(root: Path, *, codex=None, move=None, worktree=None) -> Project:
     with closing(sqlite3.connect(registry, timeout=.05)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         db.execute('''CREATE TABLE IF NOT EXISTS copies(
-                    root TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, codex INTEGER NOT NULL)''')
+                    root TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, codex INTEGER NOT NULL,
+                    device INTEGER, inode INTEGER)''')
+        if 'device' not in {row[1] for row in db.execute('PRAGMA table_info(copies)')}:
+            db.execute('ALTER TABLE copies ADD COLUMN device INTEGER')
+            db.execute('ALTER TABLE copies ADD COLUMN inode INTEGER')
         copies = db.execute('SELECT * FROM copies').fetchall()
         selected = move or worktree
-        if selected is not None and not any(key == selected for _, key, _ in copies):
+        if selected is not None and not any(key == selected for _, key, *_ in copies):
             raise ValueError('unknown project ID')
         project_id = selected or uuid.uuid4().hex
-        for path, existing, enabled in copies:
+        for path, existing, enabled, device, inode in copies:
             if Path(path) != root and (root.is_relative_to(path) or Path(path).is_relative_to(root)):
                 raise ValueError('overlapping project roots')
             if Path(path) == root:
                 if selected:
                     raise ValueError('root already registered')
+                if device is not None and not _matches(root, device, inode):
+                    raise ValueError('registered project was replaced, move it explicitly')
                 project_id = existing
             if existing == project_id and codex is None:
                 codex = bool(enabled)
         if move:
-            missing = [path for path, key, _ in copies if key == move and not os.path.lexists(path)]
+            missing = [path for path, key, _, device, inode in copies if key == move and
+                       (not os.path.lexists(path) or device is not None and not _matches(path, device, inode))]
             if len(missing) != 1:
                 raise ValueError('move requires exactly one absent worktree')
             db.execute('DELETE FROM copies WHERE root=?', (missing[0],))
-        project = Project(project_id, root, bool(codex))
+        project = Project(project_id, root, bool(codex), stat.st_dev, stat.st_ino)
         private_dir(project.home)
         db.execute('UPDATE copies SET codex=? WHERE project_id=?', (project.codex, project_id))
-        db.execute('INSERT OR REPLACE INTO copies VALUES(?,?,?)', (str(root), project_id, project.codex))
+        db.execute('INSERT OR REPLACE INTO copies VALUES(?,?,?,?,?)',
+                   (str(root), project_id, project.codex, project.device, project.inode))
         return project
 
 
@@ -105,11 +124,15 @@ def resolve() -> Project:
     private_dir(home)
     root = Path.cwd().resolve()
     with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
-        roots = [Project(key, Path(path), bool(enabled)) for path, key, enabled
+        if 'device' not in {row[1] for row in db.execute('PRAGMA table_info(copies)')}:
+            raise ValueError('register the project again to verify the directory')
+        roots = [Project(key, Path(path), bool(enabled), device, inode) for path, key, enabled, device, inode
                  in db.execute('SELECT * FROM copies') if root.is_relative_to(path)]
     if len(roots) != 1 or not _within(roots[0].root, root):
         raise ValueError('project not registered or ambiguous')
     project = roots[0]
+    if not _matches(project.root, project.device, project.inode):
+        raise ValueError('project directory changed or unverified')
     if not project.home.is_dir() or (home / 'projects').is_symlink():
         raise ValueError('project data unavailable')
     private_dir(project.home)

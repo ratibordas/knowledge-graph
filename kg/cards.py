@@ -9,7 +9,7 @@ _FIELDS = {
     "title", "rule", "rationale", "scope", "exceptions", "source", "source_version",
     "valid_from", "valid_until", "method", "test", "rejected", "solution", "task",
     "symptom", "cause", "goal", "process", "condition", "result", "units", "expected",
-    "acceptance", "constraints", "alternatives", "input", "component", "location",
+    "acceptance", "constraints", "alternatives", "input", "component", "location", "run_id",
 }
 _FORBIDDEN = re.compile(
     r"(?:secret|password|passwd|token|authorization|api[_ -]?key|credential|пароль)\w*\s*[:=]"

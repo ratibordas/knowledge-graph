@@ -76,6 +76,7 @@ def _term(word):
 
 
 def seeds(db, query, instant):
+    """Overfetch four short pages so rejected matches do not occupy seed slots."""
     raw = query[:4096].casefold()
     identifiers = list(dict.fromkeys(re.findall(r"[\w:.-]+", raw)))[:24]
     if not identifiers:
@@ -85,7 +86,7 @@ def seeds(db, query, instant):
         SELECT * FROM cards WHERE id IN (
             SELECT id FROM cards WHERE key IN ({marks})
             UNION SELECT card FROM entities WHERE value IN ({marks})
-        ) AND status='verified' AND start<=? AND end>? ORDER BY key LIMIT 12
+        ) AND status='verified' AND start<=? AND end>? ORDER BY key LIMIT 48
     """, (*identifiers, *identifiers, instant, instant)).fetchall()
     if exact:
         return [(row, "exact") for row in exact]
@@ -103,7 +104,7 @@ def seeds(db, query, instant):
     rows = db.execute("""
         SELECT cards.* FROM lookup JOIN cards ON cards.id=lookup.rowid
         WHERE lookup MATCH ? AND status='verified' AND start<=? AND end>?
-        ORDER BY rank,key LIMIT 12
+        ORDER BY rank,key LIMIT 48
     """, (" OR ".join(terms), instant, instant))
     return [(row, "fts") for row in rows]
 
@@ -120,3 +121,33 @@ def neighbors(db, front, visited, instant, limit):
         ) AND status='verified' AND start<=? AND end>? AND id NOT IN ({seen})
         ORDER BY key LIMIT ?
     """, (*front, *front, *front, instant, instant, *visited, limit)).fetchall()
+
+
+def stale_dependencies(db, candidates, instant, fresh):
+    """Validate the shared dependency closure once, independent of fan-out.
+
+    This only checks provenance. The separate retrieval walk still reads at
+    most 36 neighboring claims and never emits third-degree neighbors.
+    """
+    roots = [row["id"] for row, _ in candidates if json.loads(row["body"]).get("links")]
+    if not roots:
+        return set()
+    ancestors = db.execute("""
+        WITH RECURSIVE required(id) AS (
+            SELECT value FROM json_each(?)
+            UNION SELECT dst FROM required JOIN links ON links.src=required.id
+        )
+        SELECT id,body,status='verified' AND start<=? AND end>? AS active
+        FROM required JOIN cards USING(id)
+        WHERE status!='verified' OR start>? OR end<=? OR json_extract(body,'$.source')!='owner'
+    """, (json.dumps(roots), instant, instant, instant, instant))
+    invalid = [row["id"] for row in ancestors if not row["active"] or not fresh(json.loads(row["body"]))]
+    if not invalid:
+        return set()
+    return {r[0] for r in db.execute("""
+        WITH RECURSIVE invalid(id) AS (
+            SELECT value FROM json_each(?)
+            UNION SELECT src FROM invalid JOIN links ON links.dst=invalid.id
+        )
+        SELECT id FROM invalid
+    """, (json.dumps(invalid),))}

@@ -1,4 +1,4 @@
-"""SQLite project storage. DDL runs only on a fresh database."""
+"""SQLite project storage. DDL runs only on initialization or an explicit offline upgrade."""
 from contextlib import closing, contextmanager
 from functools import cache, wraps
 import hashlib
@@ -6,13 +6,14 @@ import json
 import secrets
 import os
 import sqlite3
+import shutil
 
 
 class GraphError(ValueError):
     pass
 
 
-SCHEMA = """
+SCHEMA_V1 = """
 CREATE TABLE metadata (project TEXT PRIMARY KEY NOT NULL, applied INTEGER NOT NULL);
 CREATE TABLE cards (
     id INTEGER PRIMARY KEY, key TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -49,16 +50,30 @@ PRAGMA user_version = 1;
 """
 
 
+V2 = """
+ALTER TABLE runs ADD COLUMN historical INTEGER NOT NULL DEFAULT 1 CHECK(historical IN (0,1));
+CREATE INDEX by_worktree ON runs(key,revision,json_extract(body,'$.worktree'),timestamp DESC,run_id)
+    WHERE historical=0;
+PRAGMA user_version=2;
+"""
+SCHEMA = SCHEMA_V1 + V2
+
+
 def identity(kind, value):
     value = " ".join(value.casefold().split())
     return hashlib.sha256(f"{kind}:{value}".encode()).hexdigest()
+
+
+def decision_identity(body):
+    parts = [" ".join(body.get(field, "").casefold().split()) for field in ("scope", "title", "rule")]
+    return identity("scoped-decision", json.dumps(parts))
 
 
 def identities(key, body):
     # A repeated document section or a renamed copy of the same decision is
     # the same topic. Shared methods/tests alone never imply this.
     yield identity("key", key)
-    yield identity("decision", body["title"] + "\n" + body["rule"])
+    yield decision_identity(body)
     if body["source"] != "owner":
         yield identity("source", body["source"])
 
@@ -74,9 +89,9 @@ def _manifest(db):
 
 
 @cache
-def _reference():
+def _reference(version=2):
     with closing(sqlite3.connect(":memory:")) as db:
-        db.executescript(SCHEMA)
+        db.executescript(SCHEMA if version == 2 else SCHEMA_V1)
         return _manifest(db)
 
 
@@ -96,7 +111,8 @@ def snapshot(method):
 
 
 class Store:
-    def __init__(self, home, root):
+    def __init__(self, home, root, *, project=None, upgrade=False):
+        self.project = project
         from .projects import private_dir
         self.home = home.resolve()
         self.root = root.resolve(strict=True)
@@ -117,7 +133,11 @@ class Store:
                 if ledger.is_symlink() or not ledger.is_file():
                     raise GraphError("independent exclusion registry missing")
                 self.db.execute("ATTACH ? AS ledger", (ledger.as_uri() + "?mode=rw",))
-            if self.db.execute("PRAGMA user_version").fetchone()[0] != 1 or _manifest(self.db) != _reference():
+            if self.db.execute("PRAGMA user_version").fetchone()[0] == 1:
+                if not upgrade:
+                    raise GraphError("run kg upgrade before using this project")
+                self._upgrade(path)
+            if self.db.execute("PRAGMA user_version").fetchone()[0] != 2 or _manifest(self.db) != _reference():
                 raise GraphError("incompatible or damaged schema")
             if self._behind():
                 with self.write():
@@ -125,6 +145,44 @@ class Store:
         except BaseException:
             self.close()
             raise
+
+    def _upgrade(self, path):
+        # Explicit local maintenance only. Freeze writers before taking a copy
+        # through a separate reader. Both DDL and repairs roll back on failure.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("PRAGMA user_version").fetchone()[0] == 2:
+                return
+            self._behind()
+            if _manifest(self.db) != _reference(1):
+                raise GraphError("damaged v1 schema")
+            size = self.db.execute("PRAGMA page_count").fetchone()[0] * self.db.execute(
+                "PRAGMA page_size").fetchone()[0]
+            if shutil.disk_usage(self.home).free < 3 * size:
+                raise GraphError("insufficient space for offline upgrade")
+            archive = self.home / f"pre-v2-{secrets.token_hex(8)}.sqlite"
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.02)) as reader:
+                self._copy(reader, archive, 1)
+            self.db.execute("INSERT OR IGNORE INTO ledger.backups VALUES (?)", (_checksum(archive),))
+            for stmt in V2.split(";"):
+                self.db.execute(stmt)
+            self._repair_legacy()
+            if (_manifest(self.db) != _reference() or self.db.execute("PRAGMA foreign_key_check").fetchone()
+                    or self.db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"):
+                raise GraphError("invalid upgraded schema")
+
+    def _repair_legacy(self):
+        self._purge()
+        # Raw Markdown could be stored as the rule in v1. Keep such cards
+        # local until the owner supplies and approves a new summary.
+        self.db.execute("UPDATE cards SET token=NULL")
+        self.db.execute("""UPDATE cards SET body=json_set(body,'$.legacy_excerpt',1)
+                           WHERE key GLOB 'note-*' AND json_extract(body,'$.source')!='owner'""")
+        self.db.execute("DELETE FROM identities")
+        self.db.executemany("INSERT INTO identities VALUES(?,?)", (
+            (row["id"], digest) for row in self.db.execute("SELECT id,key,body FROM cards")
+            for digest in identities(row["key"], json.loads(row["body"]))))
+        self._purge()
 
     def _initialize(self, ledger):
         os.close(os.open(ledger, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
@@ -178,8 +236,9 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO ledger.blocked VALUES (?)", (identity("key", key),))
             self.db.execute("""
                 INSERT OR IGNORE INTO ledger.blocked
-                SELECT digest FROM identities JOIN cards ON card=cards.id WHERE key=?
-            """, (key,))
+                SELECT digest FROM identities WHERE card IN (
+                    SELECT card FROM identities WHERE digest=?)
+            """, (identity("key", key),))
         with self.write():
             pass
         return {"key": key, "forgotten": True,
@@ -191,42 +250,53 @@ class Store:
                 SELECT card FROM identities WHERE digest IN (SELECT digest FROM ledger.blocked))
         """)}
         # Runs can precede their first proposal, so also check unbound keys.
-        for row in self.db.execute("SELECT DISTINCT key FROM runs WHERE revision IS NULL"):
-            if self.db.execute("SELECT 1 FROM ledger.blocked WHERE digest=?", (identity("key", row[0]),)).fetchone():
-                keys.add(row[0])
-        for key in keys:
-            self.db.execute("DELETE FROM runs WHERE key=?", (key,))
-            self.db.execute("DELETE FROM lookup WHERE rowid IN (SELECT id FROM cards WHERE key=?)", (key,))
-            self.db.execute("DELETE FROM cards WHERE key=?", (key,))
+        self.db.create_function("key_digest", 1, lambda key: identity("key", key), deterministic=True)
+        self.db.execute("""
+            DELETE FROM runs WHERE revision IS NULL AND
+            key_digest(key) IN (SELECT digest FROM ledger.blocked)
+        """)
         if keys:
-            for row in self.db.execute("SELECT id,body FROM cards WHERE json_array_length(body,'$.links')>0"):
-                body = json.loads(row["body"])
-                if keys.intersection(body["links"]):
-                    body["links"] = [k for k in body["links"] if k not in keys]
-                    for key in keys:
-                        body["linked_revisions"].pop(key, None)
-                    self.db.execute("UPDATE cards SET body=?,token=NULL WHERE id=?", (json.dumps(body), row["id"]))
+            param = (json.dumps(sorted(keys)),)
+            self.db.execute("DELETE FROM runs WHERE key IN (SELECT value FROM json_each(?))", param)
+            self.db.execute("""DELETE FROM lookup WHERE rowid IN (
+                SELECT id FROM cards WHERE key IN (SELECT value FROM json_each(?)))""", param)
+            self.db.execute("DELETE FROM cards WHERE key IN (SELECT value FROM json_each(?))", param)
+
+            def unlink(content):
+                body = json.loads(content)
+                body["links"] = [k for k in body["links"] if k not in keys]
+                body["linked_revisions"] = {k: v for k, v in body["linked_revisions"].items() if k not in keys}
+                return json.dumps(body)
+
+            self.db.create_function("unlink_topic", 1, unlink)
+            self.db.execute("""UPDATE cards SET body=unlink_topic(body),token=NULL
+                WHERE EXISTS(SELECT 1 FROM json_each(body,'$.links')
+                              WHERE value IN (SELECT value FROM json_each(?)))""", param)
+            self.db.create_function("unlink_topic", 1, None)
         self.db.execute("UPDATE metadata SET applied=(SELECT count(*) FROM ledger.blocked)")
 
-    def backup(self, path):
+    def _copy(self, source, path, version):
         if path.resolve().is_relative_to(self.root):
             raise GraphError("backup must be outside the project")
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         try:
             with closing(sqlite3.connect(path, timeout=.05)) as copy:
-                self.db.backup(copy)
+                source.backup(copy)
                 copy.execute("PRAGMA journal_mode=DELETE")
                 copy.execute("UPDATE cards SET token=NULL WHERE token IS NOT NULL")
                 copy.commit()
                 if (copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
-                        or copy.execute("PRAGMA foreign_key_check").fetchone() or _manifest(copy) != _reference()):
+                        or copy.execute("PRAGMA foreign_key_check").fetchone() or _manifest(copy) != _reference(version)):
                     raise GraphError("invalid backup")
-            digest = _checksum(path)
-            with self.write():
-                self.db.execute("INSERT OR IGNORE INTO ledger.backups VALUES (?)", (digest,))
         except BaseException:
             path.unlink(missing_ok=True)
             raise
+
+    def backup(self, path):
+        self._copy(self.db, path, 2)
+        digest = _checksum(path)
+        with self.write():
+            self.db.execute("INSERT OR IGNORE INTO ledger.backups VALUES (?)", (digest,))
         return {"backup": str(path)}
 
     def restore(self, path):
@@ -241,10 +311,16 @@ class Store:
                 self.db.execute("DELETE FROM runs")
                 self.db.execute("DELETE FROM cards")
                 self.db.execute("DELETE FROM lookup")
-                for table in ("cards", "identities", "entities", "links", "runs"):
+                for table in ("cards", "identities", "entities", "links"):
                     self.db.execute(f"INSERT INTO main.{table} SELECT * FROM archive.{table}")
                 self.db.execute("INSERT INTO lookup(rowid,words) SELECT rowid,words FROM archive.lookup")
-                self._purge()
+                if self.db.execute("PRAGMA archive.user_version").fetchone()[0] == 1:
+                    self.db.execute("""INSERT INTO runs(run_id,key,revision,timestamp,body)
+                                       SELECT * FROM archive.runs""")
+                    self._repair_legacy()
+                else:
+                    self.db.execute("INSERT INTO runs SELECT * FROM archive.runs")
+                    self._purge()
                 if self.db.execute("PRAGMA foreign_key_check").fetchone():
                     raise GraphError("invalid restored references")
         finally:

@@ -4,6 +4,7 @@ from contextlib import closing
 import json
 import math
 import os
+from unittest.mock import patch
 from pathlib import Path
 import sqlite3
 import statistics
@@ -81,7 +82,8 @@ def main():
         root.mkdir()
         project = register(root, codex=True)
         with closing(Graph(project.home, project.root)) as graph:
-            _populate(graph)
+            with patch("kg.owner.confirm"):
+                _populate(graph)
             report["links"] = graph.db.execute("SELECT count(*) FROM links").fetchone()[0]
             report["plans"] = {
                 name: {n: _plan(graph, query, n) for n in (1, 5)}

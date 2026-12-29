@@ -52,15 +52,16 @@ def dispatch():
     commands.add_parser('hooks-config')
     commands.add_parser('hook')
     commands.add_parser('status')
+    commands.add_parser('upgrade')
     commands.add_parser('doctor')
     commands.add_parser('replay', help='process up to 20 pending events')
     commands.add_parser('no-decision').add_argument('turn')
     for name in ('backup', 'restore'):
         commands.add_parser(name).add_argument('path', type=Path)
-    for name in ('review', 'approve', 'reject', 'history', 'forget'):
+    for name in ('review', 'approve', 'reject', 'history', 'forget', 'revoke'):
         command = commands.add_parser(name)
         command.add_argument('key')
-        if name == 'reject':
+        if name in ('reject', 'revoke'):
             command.add_argument('--reason', required=True)
     commands.add_parser('propose', help='read a decision JSON object on stdin')
     run = commands.add_parser('run', help='capture the actual outcome of one pytest node')
@@ -74,7 +75,7 @@ def dispatch():
     note.add_argument('path')
     note.add_argument('--section', required=True)
     note.add_argument('--apply', metavar='PREVIEW_ID')
-    for field in ('scope', 'exceptions', 'rationale'):
+    for field in ('scope', 'exceptions', 'rationale', 'rule'):
         note.add_argument('--' + field)
     args = parser.parse_args()
     if args.command == 'hooks-config':
@@ -100,11 +101,15 @@ def dispatch():
             queue.dismiss(db, args.turn)
             return {'dismissed': True}
     from .core import Graph
-    with closing(Graph(project.home, project.root)) as graph:
+    with closing(Graph(project.home, project.root, project=project, upgrade=args.command == 'upgrade')) as graph:
+        if args.command == 'upgrade':
+            return graph.status()
         if args.command == 'backup':
             return graph.backup(args.path)
         if args.command == 'restore':
             return graph.restore(args.path)
+        if args.command == 'revoke':
+            return graph.revoke(args.key, args.reason)
         if args.command == 'forget':
             from .cards import check_key
             check_key(args.key)
@@ -119,12 +124,7 @@ def dispatch():
             if args.command == 'propose':
                 card = graph.propose(read_input())
             else:
-                from .runner import run
-                revision = graph.run_revision(args.key, args.test)
-                evidence = run(project.root, args.key, revision, args.test)
-                if projects.resolve() != project:
-                    raise ValueError('access changed during run')
-                card = graph.record_run(evidence)
+                card = graph.run(args.key, args.test)
             try:
                 queue.observe_action(project, proposed=args.command == 'propose')
             except (OSError, sqlite3.Error):
@@ -142,9 +142,6 @@ def dispatch():
             token = preview.pop('token')
             if args.command == 'review':
                 return preview
-            owner.confirm(f'KG {args.command} {args.key} in {project.root}', preview)
-            if projects.resolve() != project:
-                raise ValueError('project changed')
             if args.command == 'reject':
                 return graph.reject(args.key, token, args.reason)
             return graph.approve(args.key, token)

@@ -2,14 +2,13 @@
 from datetime import UTC, datetime
 import hashlib
 import json
-import re
 import secrets
 
-from . import retrieval, symbols
+from . import owner, projects, retrieval, runner, symbols
 from .cards import check_key, fields, missing, safe_text
 from .projects import checked_file
 from .runner import fingerprint
-from .store import GraphError, Store, identities, identity, snapshot
+from .store import GraphError, Store, decision_identity, identities, identity, snapshot
 
 
 def _now():
@@ -66,6 +65,7 @@ class Graph(Store):
         if not isinstance(data, dict):
             raise GraphError("expected a proposal object")
         data = data.copy()
+        keyless = "key" not in data
         key = data.pop("key", secrets.token_hex(8))
         check_key(key)
         expected = data.pop("expected_revision", None)
@@ -83,12 +83,20 @@ class Graph(Store):
         body["source_version"] = version
         aliases = tuple(identities(key, body))
         with self.write():
-            self.guard(*aliases)
+            # Legacy ledgers contain unscoped prohibitions that cannot be narrowed.
+            self.guard(*aliases, identity("decision", body["title"] + "\n" + body["rule"]))
             body["linked_revisions"] = retrieval.targets(
                 self.db, key, body.get("links", []), max(start, _now()))
             row = self._head(key)
+            if keyless:
+                matches = self.db.execute("""
+                    SELECT c.* FROM identities i JOIN cards c ON c.id=i.card
+                    WHERE i.digest=? ORDER BY c.created DESC,c.id DESC""", (decision_identity(body),))
+                row = next((r for r in matches if json.loads(r["body"]) == body), None)
             if row and json.loads(row["body"]) == body:
-                return _card(row)
+                if row["status"] in ("rejected", "superseded"):
+                    raise GraphError("proposal already rejected or superseded")
+                return _card(row) | {"reason": None, "missing": missing(body)}
             if (row and expected != row["revision"]) or (not row and expected not in (0, None)):
                 raise GraphError("revision conflict, review the latest revision")
             if row and row["status"] == "proposed":
@@ -99,9 +107,18 @@ class Graph(Store):
                     VALUES (?,?,'proposed',?,?,?,?)""",
                 (key, revision, json.dumps(body, ensure_ascii=False), _now(), start, end),
             )
+            if "run_id" in body:
+                bound = self.db.execute("""
+                    UPDATE runs SET revision=?, historical=1
+                    WHERE run_id=? AND key=? AND revision IS NULL AND historical=0
+                    AND json_extract(body,'$.test')=? AND json_extract(body,'$.worktree')=?
+                    AND json_extract(body,'$.fingerprint') IS NOT NULL
+                """, (revision, body["run_id"], key, body["test"], _digest(str(self.root))))
+                if not bound.rowcount:
+                    raise GraphError("no compatible unbound observation")
             self.db.executemany("INSERT INTO identities VALUES (?,?)",
                                 ((inserted.lastrowid, digest) for digest in aliases))
-            return _card(self._head(key))
+            return _card(self._head(key)) | {"missing": missing(body)}
 
     def review(self, key):
         token = secrets.token_urlsafe()
@@ -110,12 +127,27 @@ class Graph(Store):
             if not row or row["status"] != "proposed":
                 raise GraphError("no pending proposal")
             self.db.execute("UPDATE cards SET token=? WHERE id=?", (_consent(self.home, row, token), row["id"]))
-            previous = self.db.execute(
-                "SELECT * FROM cards WHERE key=? AND status='verified' ORDER BY revision DESC LIMIT 1",
-                (key,),
-            ).fetchone()
-            return {"token": token, "proposal": _card(row), "missing": missing(json.loads(row["body"])),
-                    "previous": _card(previous) if previous else None}
+            return {"token": token, **self._preview(row)}
+
+    def _preview(self, row):
+        previous = self.db.execute(
+            "SELECT * FROM cards WHERE key=? AND status='verified' ORDER BY revision DESC LIMIT 1",
+            (row["key"],),
+        ).fetchone()
+        return {"proposal": _card(row), "missing": missing(json.loads(row["body"])),
+                "previous": _card(previous) if previous else None}
+
+    def _check_project(self):
+        if self.project is not None and projects.resolve() != self.project:
+            raise GraphError("project changed")
+
+    def _confirm(self, key, token, action, **changes):
+        head = self._head(key)
+        if not head or head["token"] != _consent(self.home, head, token):
+            raise GraphError("review required")
+        owner.confirm(f"KG {action} {key} in {self.root}", self._preview(head) | changes)
+        self._check_project()
+        return head
 
     def _decide(self, key, token, status, reason=None):
         row = self._head(key)
@@ -127,21 +159,40 @@ class Graph(Store):
         )
         return self._head(key)
 
+    def revoke(self, key, reason):
+        check_key(key)
+        if not safe_text(reason):
+            raise GraphError("invalid reason")
+        instant = _now()
+        row = self.db.execute("""SELECT * FROM cards WHERE key=? AND status='verified'
+                                 AND start<=? AND end>?""", (key, instant, instant)).fetchone()
+        if not row:
+            raise GraphError("no active rule")
+        owner.confirm(f"KG revoke {key} in {self.root}", {"current": _card(row), "reason": reason})
+        self._check_project()
+        with self.write():
+            now = _now()
+            current = self.db.execute("SELECT * FROM cards WHERE id=?", (row["id"],)).fetchone()
+            if current != row or not row["start"] <= now < row["end"]:
+                raise GraphError("active rule changed")
+            self.db.execute("UPDATE cards SET end=?,reason=? WHERE id=?", (now, reason, row["id"]))
+            self.db.execute("UPDATE cards SET token=NULL WHERE key=? AND status='proposed'", (key,))
+            return {"key": key, "revision": row["revision"], "valid_until": now}
+
     def reject(self, key, token, reason):
         if not safe_text(reason):
             raise GraphError("invalid reason")
+        self._confirm(key, token, "reject", reason=reason)
         with self.write():
             return _card(self._decide(key, token, "rejected", reason))
 
     def approve(self, key, token):
-        head = self._head(key)
-        if not head or head["token"] != _consent(self.home, head, token):
-            raise GraphError("review required")
+        head = self._confirm(key, token, "approve")
         body = json.loads(head["body"])
         gaps = missing(body)
         if gaps:
             raise GraphError("incomplete proposal, check " + ", ".join(gaps))
-        if not self._fresh(body):
+        if not self._fresh(body) or not self._sources_fresh(body["linked_revisions"]):
             with self.write():
                 self.db.execute("UPDATE cards SET token=NULL WHERE id=? AND token=?", (head["id"], head["token"]))
             raise GraphError("source changed, submit a new proposal")
@@ -159,7 +210,17 @@ class Graph(Store):
             retrieval.index(self.db, row["id"], key, body)
             return _card(row)
 
+    def _sources_fresh(self, revisions):
+        if not revisions:
+            return True
+        rows = self.db.execute("""
+            SELECT c.body FROM json_each(?) r JOIN cards c ON c.key=r.key AND c.revision=r.value
+        """, (json.dumps(revisions),)).fetchall()
+        return len(rows) == len(revisions) and all(self._fresh(json.loads(row[0])) for row in rows)
+
     def _fresh(self, body):
+        if body.get("legacy_excerpt"):
+            return False
         try:
             return _source_version(self.root, body["source"]) == body["source_version"]
         except (ValueError, OSError):
@@ -167,68 +228,67 @@ class Graph(Store):
 
     @snapshot
     def history(self, key):
-        cards = [_card(row) for row in self.db.execute(
+        rows = self.db.execute(
             "SELECT * FROM cards WHERE key=? ORDER BY revision DESC", (key,)
-        )]
+        ).fetchall()
+        cards = [_card(row) for row in rows]
         grouped = {}
         for row in self.db.execute("SELECT * FROM runs WHERE key=? ORDER BY timestamp DESC,run_id", (key,)):
-            grouped.setdefault(row["revision"], []).append(json.loads(row["body"]))
+            run = json.loads(row["body"]) | {"historical": bool(row["historical"])}
+            grouped.setdefault(row["revision"], []).append(run)
         if grouped.get(None):
             cards.append({"key": key, "revision": None, "status": "observed"})
-        current = fingerprint(self.root) if grouped else None
         instant = _now()
+        candidates = [(r, "") for r in rows if r["status"] == "verified"
+                      and r["start"] <= instant < r["end"] and r["revision"] in grouped]
+        stale = retrieval.stale_dependencies(self.db, candidates, instant, self._fresh)
+        active = {r["revision"] for r, _ in candidates if r["id"] not in stale}
+        self._attach_runs([c for c in cards if c["revision"] in active and self._fresh(c)])
         for card in cards:
             card["runs"] = grouped.get(card["revision"], [])
-            active = (card["status"] == "verified" and card["valid_from"] <= instant
-                      and (card["valid_until"] or _FOREVER) > instant and self._fresh(card))
-            for i, run in enumerate(card["runs"]):
-                run["current"] = active and i == 0 and self._matches(run, current)
+            latest = card.pop("latest_run", None)
+            for run in card["runs"]:
+                run["current"] = bool(latest and run["run_id"] == latest["run_id"])
         return cards
 
-    @snapshot
-    def run_revision(self, key, test):
-        check_key(key)
+    def _scenario(self, key, test):
         self.guard(identity("key", key))
         instant = _now()
-        rows = self.db.execute(
-            """SELECT * FROM cards WHERE key=? AND
+        return self.db.execute(
+            """SELECT revision,body,created FROM cards WHERE key=? AND
                (status='proposed' OR (status='verified' AND start<=? AND end>?))
-               ORDER BY revision DESC""", (key, instant, instant))
-        for row in rows:
-            body = json.loads(row["body"])
-            if body.get("test") == test and self._fresh(body):
-                return row["revision"]
-        return None
+               AND json_extract(body,'$.test')=? ORDER BY revision DESC LIMIT 1""",
+            (key, instant, instant, test)).fetchone()
 
-    def record_run(self, data):
-        if set(data) != {"key", "revision", "test", "run_id", "outcome", "timestamp", "fingerprint",
-                         "exit_code", "environment", "worktree"}:
-            raise GraphError("invalid run fields")
-        key, rev = data["key"], data["revision"]
+    @snapshot
+    def _binding(self, key, test):
+        row = self._scenario(key, test)
+        if row and not self._fresh(json.loads(row["body"])):
+            raise GraphError("source changed")
+        return tuple(row) if row else None
+
+    def run(self, key, test):
         check_key(key)
-        check_key(data["run_id"])
-        if (data["worktree"] != str(self.root)
-                or not all(safe_text(data[k]) for k in ("test", "environment"))
-                or data["outcome"] not in ("passed", "failed", "unknown", "blocked", "skipped")
-                or data["fingerprint"] is not None and not re.fullmatch("[a-f0-9]{64}", data["fingerprint"])
-                or data["exit_code"] is not None and type(data["exit_code"]) is not int
-                or data["outcome"] == "passed" and data["exit_code"] != 0):
-            raise GraphError("invalid run evidence")
-        run = data | {"timestamp": _instant(data["timestamp"]), "worktree": _digest(str(self.root))}
+        if not safe_text(test):
+            raise GraphError("invalid test")
+        binding = self._binding(key, test)
+        rev = binding[0] if binding else None
+        run = runner.run(self.root, key, rev, test)
+        self._check_project()
+        if binding and not self._fresh(json.loads(binding[1])):
+            raise GraphError("source changed during run")
+        run["worktree"] = _digest(str(self.root))
         body = json.dumps(run, sort_keys=True)
         with self.write():
-            self.guard(identity("key", key))
-            if rev is not None:
-                row = self.db.execute(
-                    "SELECT body FROM cards WHERE key=? AND revision=?", (key, rev)).fetchone()
-                if not row or json.loads(row[0])["test"] != run["test"]:
-                    raise GraphError("scenario mismatch")
+            row = self._scenario(key, test)
+            if (tuple(row) if row else None) != binding:
+                raise GraphError("scenario changed during run")
             existing = self.db.execute("SELECT body FROM runs WHERE run_id=?", (run["run_id"],)).fetchone()
             if existing:
                 if existing[0] != body:
                     raise GraphError("run ID conflict")
                 return run
-            self.db.execute("INSERT INTO runs VALUES (?,?,?,?,?)",
+            self.db.execute("INSERT INTO runs VALUES (?,?,?,?,?,0)",
                             (run["run_id"], key, rev, run["timestamp"], body))
         return run
 
@@ -244,8 +304,9 @@ class Graph(Store):
         rows = self.db.execute(f"""
             WITH selected(key,revision) AS (VALUES {placeholders})
             SELECT (SELECT body FROM runs WHERE runs.key=selected.key AND runs.revision=selected.revision
+                    AND historical=0 AND json_extract(body,'$.worktree')=?
                     ORDER BY timestamp DESC,run_id LIMIT 1) FROM selected
-        """, tuple(x for pair in selected for x in pair))
+        """, (*[x for pair in selected for x in pair], _digest(str(self.root))))
         runs = [json.loads(row[0]) for row in rows if row[0]]
         current = fingerprint(self.root) if runs else None
         for card in selected.values():
@@ -256,10 +317,12 @@ class Graph(Store):
 
     @snapshot
     def status(self):
-        pending = [r[0] for r in self.db.execute(
-            "SELECT key FROM cards WHERE status='proposed' ORDER BY key LIMIT 100")]
+        pending = {r["key"]: missing(json.loads(r["body"])) for r in self.db.execute(
+            "SELECT key,body FROM cards WHERE status='proposed' ORDER BY key LIMIT 100")}
         counts = dict(self.db.execute("SELECT status,count(*) FROM cards GROUP BY status"))
-        return {"schema": 1, "pending_keys": pending, "pending": counts.get("proposed", 0),
+        return {"schema": 2, "pending_keys": list(pending),
+                "pending_missing": {key: gaps for key, gaps in pending.items() if gaps},
+                "pending": counts.get("proposed", 0),
                 "approved": counts.get("verified", 0),
                 "runs": self.db.execute("SELECT count(*) FROM runs").fetchone()[0]}
 
@@ -274,16 +337,17 @@ class Graph(Store):
         for depth in range(3):
             front = []
             conflicted = retrieval.conflicts(self.db, candidates, instant)
+            stale = retrieval.stale_dependencies(self.db, candidates, instant, self._fresh)
             for row, matched in candidates:
                 visited.add(row["id"])
                 card = _card(row)
-                if row["id"] in conflicted or not self._fresh(card):
+                if row["id"] in conflicted or row["id"] in stale or not self._fresh(card):
                     status = "conflicted" if row["id"] in conflicted else "stale"
                     warnings.append({"status": status, "key": row["key"], "revision": row["revision"],
                                      "matched_by": matched})
                     continue
                 front.append(row["id"])
-                result.append(card | {"matched_by": matched})
+                result.append(card | {"matched_by": matched, "reason": None})
                 if len(result) == limit:
                     break
             if not expand or not front or depth == 2 or len(result) == limit or not remaining:

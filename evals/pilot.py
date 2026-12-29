@@ -1,6 +1,7 @@
 """Synthetic owner decisions only. No input path, editable payload or live approval API."""
 from contextlib import closing, contextmanager
 import os
+from unittest.mock import patch
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -49,7 +50,7 @@ def pilot(variant: str):
     with _isolated_projects() as (base, home):
         root = shutil.copytree(PILOT, base / "billing")
         project = register(root, codex=True)
-        with closing(Graph(project.home, root)) as graph:
+        with closing(Graph(project.home, root)) as graph, patch("kg.owner.confirm"):
             for card in {"empty": [], "R1": [R1], "R2": [R1, R2]}[variant]:
                 key = graph.propose(card)["key"]
                 preview = graph.review(key)
