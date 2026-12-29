@@ -242,3 +242,56 @@ def test_stale_exact_match_falls_back_to_fresh_text_match(graph):
     current, warning = graph.search("BILL-142 refund")
     assert (current["key"], current["matched_by"]) == ("new", "fts")
     assert warning["status"] == "stale"
+
+
+@pytest.mark.parametrize("state", ["proposed", "rejected", "verified"])
+def test_forget_removes_only_linked_revisions_from_independent_topic(graph, state):
+    _publish(graph, "base", rule="Alpha")
+    _publish(graph, "mixed", rule="Independent")
+    derived = RULE | {"key": "mixed", "rule": "Based on Alpha", "expected_revision": 1, "links": ["base"]}
+    graph.propose(derived)
+    with patch("kg.owner.confirm"):
+        token = graph.review("mixed")["token"]
+        if state == "verified":
+            graph.approve("mixed", token)
+        elif state == "rejected":
+            graph.reject("mixed", token, "incorrect")
+    backup = graph.home.parent / "mixed-backup"
+    graph.backup(backup)
+    graph.forget("base")
+    for restore in (False, True):
+        if restore:
+            graph.restore(backup)
+        remaining, = graph.history("mixed")
+        assert remaining["rule"] == "Independent"
+        assert bool(graph.search("mixed")) == (state != "verified")
+        with pytest.raises(GraphError, match="forgotten"):
+            graph.propose(derived)
+        assert graph.propose(RULE | {"key": "mixed", "rule": "Safe", "expected_revision": 1})["revision"] == 3
+
+
+def test_review_compares_the_exact_rule_replaced_by_backdated_change(graph):
+    _publish(graph, "term", rule="Current", valid_from="2026-01-01")
+    _publish(graph, "term", rule="Future", valid_from="2028-01-01", expected_revision=1)
+    graph.propose(RULE | {"key": "term", "rule": "Correction", "expected_revision": 2, "valid_from": "2027-01-01"})
+    preview = graph.review("term")
+    assert preview["previous"]["rule"] == "Current"
+    with patch("kg.owner.confirm") as confirm:
+        graph.approve("term", preview["token"])
+        assert confirm.call_args.args[1]["previous"]["revision"] == 1
+
+
+def test_restore_cannot_revive_dependents_of_a_former_copy_of_forgotten_claim(graph):
+    _publish(graph, "base", rule="Alpha")
+    initial = graph.home.parent / "initial"
+    graph.backup(initial)
+    _publish(graph, "old-copy", rule="Derived text")
+    _publish(graph, "reader", rule="Relies on derived text", links=["old-copy"])
+    previous = graph.home.parent / "old-copy"
+    graph.backup(previous)
+    graph.restore(initial)
+    _publish(graph, "derived", rule="Derived text", links=["base"])
+    graph.forget("base")
+    graph.restore(previous)
+    assert not graph.history("old-copy")
+    assert not graph.history("reader")

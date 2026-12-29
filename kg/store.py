@@ -124,6 +124,7 @@ class Store:
         os.close(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
         self.db = sqlite3.connect(path.as_uri(), timeout=.02, isolation_level=None, uri=True)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("key_digest", 1, lambda key: identity("key", key), deterministic=True)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA trusted_schema=OFF")
         try:
@@ -225,6 +226,7 @@ class Store:
         self.db.close()
 
     def guard(self, *digests):
+        digests = (*digests, *("derived:" + d for d in digests))
         marks = ",".join("?" * len(digests))
         if self.db.execute(f"SELECT 1 FROM ledger.blocked WHERE digest IN ({marks})", digests).fetchone():
             raise GraphError("forgotten topic")
@@ -241,42 +243,60 @@ class Store:
                 "warning": "External sources and previously created copies may still contain this topic."}
 
     def _extend_exclusions(self):
-        # Published links are indexed. Drafts also depend on their targets,
-        # but are deliberately absent from the searchable links table.
+        # Aliases share the whole topic. Dependents only lose the revisions
+        # that actually used an excluded premise, including unpublished drafts.
+        self.db.execute("""
+            WITH RECURSIVE aliases(id,digest) AS (
+                SELECT NULL,digest FROM ledger.blocked WHERE length(digest)=64
+                UNION SELECT i.card,NULL FROM aliases a JOIN identities i ON i.digest=a.digest
+                UNION SELECT NULL,i.digest FROM aliases a JOIN identities i ON i.card=a.id
+            )
+            INSERT OR IGNORE INTO ledger.blocked
+            SELECT digest FROM aliases WHERE digest IS NOT NULL
+        """)
         self.db.execute("""
             WITH RECURSIVE drafts(src,dst) AS MATERIALIZED (
                 SELECT c.id,t.id FROM cards c JOIN json_each(c.body,'$.linked_revisions') ref
                 JOIN cards t ON t.key=ref.key AND t.revision=ref.value
                 WHERE c.status!='verified'
             ), affected(id,digest) AS (
-                SELECT NULL,digest FROM ledger.blocked
+                SELECT NULL,digest FROM ledger.blocked WHERE length(digest)=64
+                UNION SELECT NULL,substr(digest,9) FROM ledger.blocked WHERE digest GLOB 'derived:*'
+                UNION SELECT id,NULL FROM cards WHERE 'revision:'||key_digest(key)||':'||revision
+                    IN (SELECT digest FROM ledger.blocked)
                 UNION SELECT i.card,NULL FROM affected a JOIN identities i ON i.digest=a.digest
                 UNION SELECT NULL,i.digest FROM affected a JOIN identities i ON i.card=a.id
+                    JOIN cards c ON c.id=a.id WHERE i.digest!=key_digest(c.key)
                 UNION SELECT src,NULL FROM affected a JOIN links ON links.dst=a.id
                 UNION SELECT src,NULL FROM affected a JOIN drafts ON drafts.dst=a.id
             )
             INSERT OR IGNORE INTO ledger.blocked
-            SELECT digest FROM affected WHERE digest IS NOT NULL
+            SELECT 'revision:'||key_digest(c.key)||':'||c.revision FROM affected a JOIN cards c ON c.id=a.id
+            UNION ALL
+            SELECT 'derived:'||digest FROM affected WHERE digest IS NOT NULL
+                AND digest NOT IN (SELECT digest FROM ledger.blocked)
         """)
+
+    def next_revision(self, key, last):
+        # A removed revision must never acquire a different meaning after restore.
+        prefix = "revision:" + identity("key", key) + ":"
+        highest = self.db.execute("""
+            SELECT max(CAST(substr(digest,?) AS INTEGER)) FROM ledger.blocked WHERE digest GLOB ?
+        """, (len(prefix) + 1, prefix + "*")).fetchone()[0]
+        return max(last, highest or 0) + 1
 
     def _purge(self):
         self._extend_exclusions()
-        keys = {row[0] for row in self.db.execute("""
-            SELECT DISTINCT key FROM cards WHERE id IN (
-                SELECT card FROM identities WHERE digest IN (SELECT digest FROM ledger.blocked))
-        """)}
-        # Runs can precede their first proposal, so also check unbound keys.
-        self.db.create_function("key_digest", 1, lambda key: identity("key", key), deterministic=True)
         self.db.execute("""
             DELETE FROM runs WHERE revision IS NULL AND
             key_digest(key) IN (SELECT digest FROM ledger.blocked)
         """)
-        if keys:
-            param = (json.dumps(sorted(keys)),)
-            self.db.execute("DELETE FROM runs WHERE key IN (SELECT value FROM json_each(?))", param)
-            self.db.execute("""DELETE FROM lookup WHERE rowid IN (
-                SELECT id FROM cards WHERE key IN (SELECT value FROM json_each(?)))""", param)
-            self.db.execute("DELETE FROM cards WHERE key IN (SELECT value FROM json_each(?))", param)
+        # Bound runs and incoming/outgoing edges cascade at revision granularity.
+        self.db.execute("""DELETE FROM lookup WHERE rowid IN (
+            SELECT id FROM cards WHERE 'revision:'||key_digest(key)||':'||revision
+            IN (SELECT digest FROM ledger.blocked))""")
+        self.db.execute("""DELETE FROM cards WHERE 'revision:'||key_digest(key)||':'||revision
+                          IN (SELECT digest FROM ledger.blocked)""")
 
         self.db.execute("UPDATE metadata SET applied=(SELECT count(*) FROM ledger.blocked)")
 

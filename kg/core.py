@@ -101,7 +101,7 @@ class Graph(Store):
                 raise GraphError("revision conflict, review the latest revision")
             if row and row["status"] == "proposed":
                 self.db.execute("UPDATE cards SET token=NULL,status='superseded' WHERE id=?", (row["id"],))
-            revision = row["revision"] + 1 if row else 1
+            revision = self.next_revision(key, row["revision"] if row else 0)
             # Show the owner the actual interval before approving a correction.
             next_start = self.db.execute("""SELECT min(start) FROM cards WHERE key=?
                 AND status='verified' AND start>? AND end>start""", (key, start)).fetchone()[0]
@@ -136,8 +136,9 @@ class Graph(Store):
 
     def _preview(self, row):
         previous = self.db.execute(
-            "SELECT * FROM cards WHERE key=? AND status='verified' ORDER BY revision DESC LIMIT 1",
-            (row["key"],),
+            """SELECT * FROM cards WHERE key=? AND status='verified' AND start<=? AND end>?
+               ORDER BY revision DESC LIMIT 1""",
+            (row["key"], row["start"], row["start"]),
         ).fetchone()
         return {"proposal": _card(row), "missing": missing(json.loads(row["body"])),
                 "previous": _card(previous) if previous else None}
